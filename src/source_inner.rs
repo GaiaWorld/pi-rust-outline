@@ -1,76 +1,168 @@
 fn begin_inner(
-    _version: FileVersion,
-    _expected_bytes: Option<u32>,
-    _byte_limit: u32,
+    version: FileVersion,
+    expected_bytes: Option<u32>,
+    byte_limit: u32,
 ) -> Result<FileInput, SourceInputError> {
-    todo!(
-        "目标　建立一份文件版本（file version）的接收对象。
-前提　调用方提供身份、可选声明长度（declared length）和字节上限（byte limit）。
-行为　已声明长度超过上限时返回 ByteLimitExceeded。否则保存三个输入，缓冲区（buffer）为 Some 空 Vec。
-验证　用 begin 检查声明超限、声明为零及未知长度。成功时已接收字节数（received bytes）为零，无需预分配。"
-    )
+    if expected_bytes.is_some_and(|length| length > byte_limit) {
+        return Err(SourceInputError::ByteLimitExceeded { limit: byte_limit });
+    }
+
+    // 声明长度（declared length）只作校验，缓冲区（buffer）随收到的字节增长。
+    Ok(FileInput {
+        version,
+        expected_bytes,
+        byte_limit,
+        buffer: Some(Vec::new()),
+    })
 }
 
 fn push_chunk_inner(
-    _buffer: &mut Option<Vec<u8>>,
-    _expected_bytes: Option<u32>,
-    _byte_limit: u32,
-    _offset: u32,
-    _bytes: &[u8],
+    buffer: &mut Option<Vec<u8>>,
+    expected_bytes: Option<u32>,
+    byte_limit: u32,
+    offset: u32,
+    bytes: &[u8],
 ) -> Result<u32, SourceInputError> {
-    todo!(
-        "目标　在本接收对象上追加连续字节或确认相同的重放（replay）。
-前提　buffer 为 Some 时存有长度 n 的连续前缀（prefix）。None 返回 Closed。
-行为　偏移大于 n 或从前缀中跨过 n 时，返回 UnexpectedOffset。完全位于前缀内的块按字节比较，相同返回 n，不同返回第一处差异的 ReplayConflict。偏移为 n 时，空块返回 n。其余依次检查累加长度能否表示并满足字节上限（byte limit）、声明长度（declared length）以及 Vec::try_reserve。失败分别返回 ByteLimitExceeded、DeclaredLengthExceeded 或 AllocationFailed。预留成功后追加并返回新长度。
-边界　写入前完成全部检查。任何失败保留已接收内容，块边界可截断 UTF-8 字符。
-验证　从 push_chunk 核对跳过偏移、跨越前缀、相同重放、首处冲突、长度边界和错误后可继续完成。"
-    )
+    let buffer = buffer.as_mut().ok_or(SourceInputError::Closed)?;
+    // 已接收字节数（received bytes）始终在 u32 字节上限（byte limit）内。
+    let expected_offset = buffer.len() as u32;
+    if offset != expected_offset {
+        // 先检查完整范围。跨过已接收末尾的块按非预期偏移（unexpected offset）处理。
+        let received = buffer
+            .get(offset as usize..)
+            .and_then(|remaining| remaining.get(..bytes.len()))
+            .ok_or(SourceInputError::UnexpectedOffset {
+                expected_offset,
+                offset,
+            })?;
+        if let Some(index) = received.iter().zip(bytes).position(|(old, new)| old != new) {
+            // 差异位于已验证的范围内，绝对偏移小于已接收字节数（received bytes）。
+            return Err(SourceInputError::ReplayConflict {
+                offset: offset + index as u32,
+            });
+        }
+        return Ok(expected_offset);
+    }
+
+    // 长度无法用 u32 表示时也属于超过字节上限（byte limit exceeded）。
+    // 先报告该错误，随后才检查声明长度（declared length）。
+    let next_offset = u32::try_from(bytes.len())
+        .ok()
+        .and_then(|length| expected_offset.checked_add(length))
+        .filter(|&length| length <= byte_limit)
+        .ok_or(SourceInputError::ByteLimitExceeded { limit: byte_limit })?;
+    if let Some(expected_bytes) = expected_bytes.filter(|&length| next_offset > length) {
+        return Err(SourceInputError::DeclaredLengthExceeded { expected_bytes });
+    }
+
+    // 预留成功后追加已有容量中的字节。内存预留失败（allocation failed）保留前缀。
+    buffer
+        .try_reserve(bytes.len())
+        .map_err(|_| SourceInputError::AllocationFailed)?;
+    buffer.extend_from_slice(bytes);
+    Ok(next_offset)
 }
 
 fn finish_inner(
-    _buffer: &mut Option<Vec<u8>>,
-    _expected_bytes: Option<u32>,
+    buffer: &mut Option<Vec<u8>>,
+    expected_bytes: Option<u32>,
 ) -> Result<Vec<u8>, SourceInputError> {
-    todo!(
-        "目标　从长度符合的接收对象移交完整缓冲区（buffer）。
-行为　None 返回 Closed。声明长度（declared length）已知且尚未收齐时，报告 Incomplete 并保留 Some 及其内容。长度符合时从 Some 取出 Vec，置为 None。完成的壳侧随后交由 SourceText::from_bytes 检查编码。
-验证　从 finish 核对过早结束可补块、成功结束返回完整源码以及无效 UTF-8（invalid UTF-8）后也已结束。"
-    )
+    let received_bytes = buffer.as_ref().ok_or(SourceInputError::Closed)?.len() as u32;
+    if let Some(expected_bytes) = expected_bytes.filter(|&length| received_bytes < length) {
+        // 尚未收齐（incomplete）时原缓冲区（buffer）仍可用于续传。
+        return Err(SourceInputError::Incomplete {
+            expected_bytes,
+            received_bytes,
+        });
+    }
+
+    // 移交原缓冲区（buffer）的同时结束接收，后续由完整字节入口验证编码（encoding）。
+    buffer.take().ok_or(SourceInputError::Closed)
 }
 
 fn from_bytes_inner(
-    _version: FileVersion,
-    _bytes: Vec<u8>,
-    _byte_limit: u32,
+    version: FileVersion,
+    bytes: Vec<u8>,
+    byte_limit: u32,
 ) -> Result<SourceText, SourceInputError> {
-    todo!(
-        "目标　将拥有的完整源码字节（source bytes）验证为源码文本（source text）。
-行为　先比较实际字节数与字节上限（byte limit）。超限返回 ByteLimitExceeded。使用 String::from_utf8 消费 Vec 并复用其存储。失败时映射 Utf8Error 的合法前缀长度和可选的错误长度为 InvalidUtf8，释放失败的字节。成功时连同文件版本（file version）保存原文。
-边界　保留中文、BOM、CRLF 及解释器声明（shebang）的全部字节。
-验证　从 from_bytes 与 finish 比较相同输入，核对空文件、超限、首字节无效及文件尾（EOF）截断。"
-    )
+    if bytes.len() > byte_limit as usize {
+        return Err(SourceInputError::ByteLimitExceeded { limit: byte_limit });
+    }
+
+    // 编码（encoding）检查接过存储的所有权（ownership），成功时保留全部原始字节。
+    let text = String::from_utf8(bytes).map_err(|invalid| {
+        let error = invalid.utf8_error();
+        // 位置有输入长度限定，已知错误长度（error length）至多三个字节。
+        // 无效 UTF-8（invalid UTF-8）转换为位置后，原缓冲区（buffer）随 invalid 释放。
+        SourceInputError::InvalidUtf8 {
+            valid_up_to: error.valid_up_to() as u32,
+            error_len: error.error_len().map(|length| length as u8),
+        }
+    })?;
+    Ok(SourceText { version, text })
 }
 
-fn span_inner(_source: &SourceText, _start_byte: u32, _end_byte: u32) -> Option<SourceSpan> {
-    todo!(
-        "目标　验证字节范围（byte range）并创建源码位置（source span）。
-行为　起点至终点按半开区间解释。范围须有序、界内且两端为 UTF-8 字符边界。合法时携带该文本的文件版本（file version）和原始端点。其它情况返回 None。
-验证　从 span 核对中文字符边界、逆序、越界，以及文件尾的空范围。"
-    )
+fn span_inner(source: &SourceText, start_byte: u32, end_byte: u32) -> Option<SourceSpan> {
+    // str::get 同时检查端点顺序、原文长度和两个 UTF-8 字符边界。
+    source.text.get(start_byte as usize..end_byte as usize)?;
+    Some(SourceSpan {
+        version: source.version,
+        start_byte,
+        end_byte,
+    })
 }
 
-fn slice_inner(_source: &SourceText, _span: SourceSpan) -> Option<&str> {
-    todo!(
-        "目标　借用源码位置（source span）所指的原始文本。
-行为　先比较文件版本（file version）。身份相同时以安全的字符串范围访问检查半开区间（half-open range），返回借用（borrow）。身份不符或范围不合法时返回 None。
-验证　从 slice 核对正确版本、同文件不同修订号（revision）、不同文件和零宽范围。"
-    )
+fn slice_inner(source: &SourceText, span: SourceSpan) -> Option<&str> {
+    // 相同数值的端点只有在同一文件版本（file version）内才指向同一位置。
+    if source.version != span.version {
+        return None;
+    }
+    // 在实际借用的原文上核对范围与 UTF-8 字符边界。
+    source
+        .text
+        .get(span.start_byte as usize..span.end_byte as usize)
 }
 
-fn fmt_inner(_error: &SourceInputError, _formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-    todo!(
-        "目标　为每种源码输入错误（source input error）写出可读的错误说明。
-行为　将原因和对应的字节上限、长度或偏移写入 formatter。无效 UTF-8（invalid UTF-8）区分已知错误长度与文件尾的不完整序列。传播格式化结果，保持错误变体（variant）及字段含义。
-验证　从 Display 核对各变体有可区分的说明，附带的字节位置与结构化字段一致。"
-    )
+fn fmt_inner(error: &SourceInputError, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match error {
+        SourceInputError::ByteLimitExceeded { limit } => {
+            write!(formatter, "超过 {limit} 字节的上限")
+        }
+        SourceInputError::DeclaredLengthExceeded { expected_bytes } => {
+            write!(formatter, "超过声明长度 {expected_bytes} 字节")
+        }
+        SourceInputError::UnexpectedOffset {
+            expected_offset,
+            offset,
+        } => write!(
+            formatter,
+            "非预期偏移 {offset}，下一块新增内容从字节 {expected_offset} 开始"
+        ),
+        SourceInputError::ReplayConflict { offset } => {
+            write!(formatter, "重放冲突，首个不同的字节位于偏移 {offset}")
+        }
+        SourceInputError::Incomplete {
+            expected_bytes,
+            received_bytes,
+        } => write!(
+            formatter,
+            "尚未收齐，声明长度为 {expected_bytes} 字节，已收到 {received_bytes} 字节"
+        ),
+        SourceInputError::InvalidUtf8 {
+            valid_up_to,
+            error_len: Some(length),
+        } => write!(
+            formatter,
+            "无效 UTF-8，从字节偏移 {valid_up_to} 开始的 {length} 个字节有误"
+        ),
+        SourceInputError::InvalidUtf8 {
+            valid_up_to,
+            error_len: None,
+        } => write!(
+            formatter,
+            "无效 UTF-8，文件尾从字节偏移 {valid_up_to} 开始的字符不完整"
+        ),
+        SourceInputError::AllocationFailed => formatter.write_str("内存预留失败"),
+        SourceInputError::Closed => formatter.write_str("文件接收已结束"),
+    }
 }
