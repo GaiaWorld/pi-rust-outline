@@ -6,3 +6,14 @@ description = "Rust 源码语法树与模块大纲库"
 license = "Apache-2.0"
 readme = "README.md"
 include = ["/src/**", "/tests/source.rs", "/README.md", "/LICENSE"]
+
+[features]
+# 单文件解析（single-file parsing）。
+syntax = ["dep:ra_ap_syntax"]
+
+[dependencies]
+ra_ap_syntax = { version = "=0.0.369", optional = true }
+
+[lints.rust]
+# 同步释放（synchronous drop）由调用方的目标编译参数启用。
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(no_salsa_async_drops)"] }

@@ -12,7 +12,26 @@
 
 ## Cargo 功能开关（feature）
 
-默认构建提供下文全部接口（API）。当前 Cargo 功能开关（feature）列表为空。
+默认构建提供源码输入。启用 `syntax` 功能开关（feature）可编入单文件解析（single-file parsing）接口（API），使用固定版 `ra_ap_syntax 0.0.369`。解析器（parser）要求 Rust 1.98 或更高版本。当前开发版本的解析声明可用于编译核对，执行解析会触发未实现占位（stub）。
+
+启用 `syntax` 时，在最终应用的 `Cargo.toml` 中使用以下配置。
+
+```toml
+[dependencies]
+pi-rust-outline = { version = "0.1", features = ["syntax"] }
+tracing = { version = "0.1", default-features = false, features = ["max_level_off", "release_max_level_off"] }
+```
+
+这些追踪（tracing）设置使解析器（parser）在调试构建（debug build）和发布构建（release build）中都跳过追踪登记。同一依赖图（dependency graph）中使用同版 `tracing` 的其他代码也受过滤设置影响。请确保该版 `tracing` 未启用 `log` 或 `log-always` 日志桥接（log bridge）。用 `cargo tree -e features -i tracing` 查询实际启用的功能开关（feature）。
+
+在最终应用的 `.cargo/config.toml` 中为目标加入同步释放（synchronous drop）参数。下面以浏览器目标为例。Linux、Windows 分别使用实际构建的目标三元组（target triple），并把参数合入目标已有的编译参数（rustflags）。
+
+```toml
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", "no_salsa_async_drops"]
+```
+
+参数须同时到达本库和解析器（parser）依赖。在缺少该参数时，本库的解析模块（module）会报告编译错误。
 
 ## 接收源码
 
@@ -58,4 +77,46 @@ fn main() -> Result<(), SourceInputError> {
     assert_eq!(source.slice(span), Some("中"));
     Ok(())
 }
+```
+
+## 读取单文件语法树和诊断
+
+使用 `syntax::ParsedFile::parse` 解析已完成且通过 UTF-8 检查的源码文本（source text）。将源码交给 `Arc::new`，让同一份文本可供不同 Rust 版本（edition）的解析结果（parse result）共享。传入具体 Rust 版本（edition），然后用 `key()` 读取组合后的解析键（parse key）。
+
+用 `root()` 读具体语法树（CST）的文件根，`children()` 按源码顺序遍历直接子元素，`is_token()` 区分词元（token）与节点（node）。通过 `span()` 和 `source().slice(span)` 读原文。语法诊断（syntax diagnostic）由 `diagnostics()` 随树一起提供，位置是原始 UTF-8 的字节范围。无可用位置的诊断仍有消息。
+
+下面给出启用 `syntax` 时的调用方式。当前解析声明处于编译核对阶段。
+
+```rust,no_run
+# #[cfg(feature = "syntax")]
+use std::sync::Arc;
+# #[cfg(feature = "syntax")]
+use pi_rust_outline::source::{FileVersion, SourceInputError, SourceText};
+# #[cfg(feature = "syntax")]
+use pi_rust_outline::syntax::{ParsedFile, RustEdition};
+
+# #[cfg(feature = "syntax")]
+fn main() -> Result<(), SourceInputError> {
+    let text = "fn broken() { let _ =; }\nfn after() {}\n";
+    let version = FileVersion {
+        file_id: 1,
+        revision: 0,
+    };
+    let source = SourceText::from_bytes(version, text.as_bytes().to_vec(), 1024)?;
+    let parsed = ParsedFile::parse(Arc::new(source), RustEdition::Rust2021);
+
+    // 语法错误可以与可读的具体语法树（CST）共存。
+    let root = parsed.root();
+    for element in root.children() {
+        if let Some(original) = element.span().and_then(|span| parsed.source().slice(span)) {
+            println!("{} {}", element.kind_name(), original);
+        }
+    }
+    for diagnostic in parsed.diagnostics() {
+        println!("{:?} {}", diagnostic.span(), diagnostic.message());
+    }
+    Ok(())
+}
+# #[cfg(not(feature = "syntax"))]
+# fn main() {}
 ```

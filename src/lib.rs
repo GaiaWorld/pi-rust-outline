@@ -2,3 +2,5 @@
 #![doc(html_no_source)]
 
 pub mod source;
+#[cfg(feature = "syntax")]
+pub mod syntax;

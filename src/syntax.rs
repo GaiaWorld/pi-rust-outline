@@ -1,0 +1,191 @@
+//! 一份源码文本（source text）的具体语法树（CST）与语法诊断（syntax diagnostic）。
+//!
+//! 启用 `syntax` 功能开关（feature）时，目标编译参数（rustflags）
+//! 须将 `--cfg no_salsa_async_drops` 传给本库及解析器（parser）依赖。
+//! 最终应用须为同版 `tracing` 同时启用 `max_level_off` 和 `release_max_level_off`，
+//! 并确保 `log`、`log-always` 日志桥接（log bridge）均处于关闭状态。
+//! 库级文档给出配置和使用示例。
+
+#[cfg(not(no_salsa_async_drops))]
+compile_error!(
+    "启用 syntax 功能开关（feature）时，请将 --cfg no_salsa_async_drops 加入目标编译参数（rustflags），使本库及 ra_ap_syntax 同步释放语法树。"
+);
+
+use std::sync::Arc;
+
+use ra_ap_syntax::{Parse, SourceFile, SyntaxElement as ParserElement};
+
+use crate::source::{FileVersion, SourceSpan, SourceText};
+
+// 内部设计（internal design），供源码维护。
+// ParsedFile 持有一份已验收的原文及该 Rust 版本的解析结果。同一原文的持有方
+// 可以分别解析，解析键总是由源码文本的文件版本与此次 Rust 版本组成。
+// 借用 SourceText::text 调用 SourceFile::parse，然后只调用一次 Parse::errors。
+// 错误位置及语法元素位置都交给 SourceText::span 校验，位置不可用时仍保留诊断消息。
+// 有序子元素借用同一原文，从根的叶子词元按源码顺序可逐字节重建该份源码。
+// 树的具体表示归本模块，公开读取时按需创建语法元素，避免整树副本。
+// 解析（parsing）同步完成。发布后通过共享借用读取，原文随最后一份 Arc 回收。
+// no_salsa_async_drops 使树资源在执行释放（drop）的线程回收。
+// 最终应用的静态追踪关闭及日志桥接关闭条件用于上游解析和诊断收集。
+
+// @trace 1
+/// Rust 版本（edition），用于显式选择解析规则。
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum RustEdition {
+    /// 使用 Rust 2015 的解析规则。
+    Rust2015,
+    /// 使用 Rust 2018 的解析规则。
+    Rust2018,
+    /// 使用 Rust 2021 的解析规则。
+    Rust2021,
+    /// 使用 Rust 2024 的解析规则。
+    Rust2024,
+}
+
+// @trace 2
+/// 解析键（parse key），在调用方的会话（session）内识别对应原文和规则。
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ParseKey {
+    /// 被解析源码的文件版本（file version）。
+    pub version: FileVersion,
+    /// 创建解析结果时使用的 Rust 版本（edition）。
+    pub edition: RustEdition,
+}
+
+// @trace 3
+/// 解析结果（parse result），同时持有原文、具体语法树（CST）和语法诊断。
+///
+/// 可同时持有同一原文在不同 Rust 版本（edition）下的结果。每份结果一直
+/// 对应创建时的文件版本（file version）。持有者释放结果时回收其语法树资源。
+pub struct ParsedFile {
+    // 源码文本（source text）由此结果与其它持有方共享。
+    source: Arc<SourceText>,
+    // Rust 版本（edition）限定语法规则及结果身份。
+    edition: RustEdition,
+    // 具体语法树（CST）保留上游的原始词元及恢复后的结构。
+    tree: Parse<SourceFile>,
+    // 语法诊断（syntax diagnostic）在交出结果前一次收集。
+    diagnostics: Vec<SyntaxDiagnostic>,
+}
+
+// @trace 4
+/// 语法元素（syntax element）是对一份解析结果中节点或词元的只读访问。
+///
+/// 视图（view）的生命周期（lifetime）受解析结果的借用约束。请在同一
+/// 线程读取语法元素，并通过同次结果的原文解释位置。
+pub struct SyntaxElement<'a> {
+    // 源码文本（source text）提供当前解析结果的字节坐标与版本。
+    source: &'a SourceText,
+    // 语法元素（syntax element）持有上游节点（node）或词元（token）视图。
+    element: ParserElement,
+}
+
+// @trace 5
+/// 语法诊断（syntax diagnostic），带上游消息及可用的原始源码位置。
+pub struct SyntaxDiagnostic {
+    // 诊断消息（diagnostic message）保留上游提供的内容。
+    message: String,
+    // 源码位置（source span）由同次解析的原文验证。
+    span: Option<SourceSpan>,
+}
+
+impl ParsedFile {
+    // @trace 6
+    /// 按 `edition` 同步解析一份已完成的 `source`。
+    ///
+    /// 结果接收该共享源码文本（source text）的持有权。空文本也可以解析。
+    /// 语法错误随结果中的语法诊断返回，具体语法树（CST）仍可读取。
+    /// 此调用在当前线程完成整文件工作。请在提交源码时用字节上限（byte limit）
+    /// 约束文件大小，并在文件之间安排预算（budget）或取消（cancellation）。
+    ///
+    /// 构建须满足模块文档的同步释放（synchronous drop）和追踪（tracing）条件。
+    /// 原文借用用于本次解析，内存随树和诊断的实际大小增长。
+    pub fn parse(source: Arc<SourceText>, edition: RustEdition) -> Self {
+        let tree = parse_inner(source.text(), edition);
+        let diagnostics = collect_diagnostics(&source, &tree);
+        Self {
+            source,
+            edition,
+            tree,
+            diagnostics,
+        }
+    }
+
+    /// 读取该结果对应的解析键（parse key）。
+    pub fn key(&self) -> ParseKey {
+        ParseKey {
+            version: self.source.version(),
+            edition: self.edition,
+        }
+    }
+
+    /// 借用该结果对应的原始源码文本（source text）。
+    pub fn source(&self) -> &SourceText {
+        &self.source
+    }
+
+    /// 读取该份具体语法树（CST）的文件根节点（root node）。
+    ///
+    /// 空文件同样有文件根，根的源码位置（source span）是空范围。
+    pub fn root(&self) -> SyntaxElement<'_> {
+        root_inner(&self.source, &self.tree)
+    }
+
+    /// 按上游顺序借用本次解析的语法诊断（syntax diagnostic）。
+    ///
+    /// 空切片表示本次解析没有诊断。
+    pub fn diagnostics(&self) -> &[SyntaxDiagnostic] {
+        &self.diagnostics
+    }
+}
+
+impl<'a> SyntaxElement<'a> {
+    /// 本元素为词元（token）时返回 `true`，为节点（node）时返回 `false`。
+    pub fn is_token(&self) -> bool {
+        is_token_inner(&self.element)
+    }
+
+    /// 取得当前解析器（parser）的语法种类名称（syntax kind name）。
+    ///
+    /// 调用会为名称生成字符串，适用于展示与调试。名称随解析器版本变化。
+    pub fn kind_name(&self) -> String {
+        kind_name_inner(&self.element)
+    }
+
+    /// 读取本元素的源码位置（source span），以原始 UTF-8 字节计。
+    ///
+    /// 无法通过原文校验时返回 `None`。合法的零宽位置仍可读取。
+    pub fn span(&self) -> Option<SourceSpan> {
+        span_inner(self.source, &self.element)
+    }
+
+    /// 按源码顺序遍历直接子元素（children），其中包括节点（node）和词元（token）。
+    ///
+    /// 遍历按需产生语法元素（syntax element）。词元，以及没有子元素的节点，
+    /// 返回空遍历。每个子元素与父元素借用同一份源码文本（source text）。
+    /// 遍历在读取父元素的线程内进行。
+    pub fn children(&self) -> impl Iterator<Item = SyntaxElement<'a>> + '_ {
+        children_inner(self.source, &self.element)
+    }
+}
+
+impl SyntaxDiagnostic {
+    /// 借用语法诊断（syntax diagnostic）的可读消息，供展示或调试。
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// 读取该诊断的源码位置（source span），以原始 UTF-8 字节计。
+    ///
+    /// 范围无法通过原文校验时返回 `None`，诊断消息仍可读。
+    pub fn span(&self) -> Option<SourceSpan> {
+        self.span
+    }
+}
+
+// 在树创建后收存同次诊断。读取 diagnostics() 直接借用已存结果。
+fn collect_diagnostics(source: &SourceText, tree: &Parse<SourceFile>) -> Vec<SyntaxDiagnostic> {
+    collect_diagnostics_inner(source, tree)
+}
+
+include!("syntax_inner.rs");
