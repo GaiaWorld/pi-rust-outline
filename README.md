@@ -37,9 +37,13 @@ rustflags = ["--cfg", "no_salsa_async_drops"]
 
 ## 登记和查询文件清单（inventory）
 
-用根标识（root ID）和以 `/` 分段的 UTF-8 相对路径构造 `VirtualPath`。空路径表示该根。路径保留原始拼写，原生路径由调用方映射。用 `InventoryEntry` 登记文件和空目录，构造时会自动补足祖先目录。文件的显式 Rust 标记优先，使用 `None` 时按文件名末段的小写 `.rs` 后缀判定。
+用根标识（root ID）和以 `/` 分段的 UTF-8 相对路径构造 `VirtualPath`。空路径表示该根。路径保留原始拼写，原生路径由调用方映射。遇到空路径段、`.`、`..` 或 NUL 时，`VirtualPathError::offset` 给出从零开始的原始字节偏移。
 
-`FileInventory::new` 可接收已列齐的目录范围。 `lookup` 返回已列出（listed）、确认缺失（missing）、未知（unknown）或未登记的根（outside roots）。 `entries` 按根标识和路径遍历（traversal），`path_of` 按文件标识反查。可按同一文件标识另行提交对应的源码内容。
+用 `InventoryEntry` 登记文件和空目录，构造时会自动补足祖先目录。文件的显式 Rust 标记优先，使用 `None` 时按文件名末段的小写 `.rs` 后缀判定。
+
+`FileInventory::new` 可接收列齐范围（complete directory scope），每个范围覆盖一个已登记或自动补足的目录及其子树。完全一致的条目合并。`InventoryError` 报告路径冲突、文件标识（file ID）冲突和无效范围，并包含涉及的路径或标识。
+
+`lookup` 返回已列出（listed）、确认缺失（missing）、未知（unknown）或未登记的根（outside roots）。 `entries` 按根标识（root ID）和路径遍历（traversal）。可用同一文件标识（file ID）提交源码，并通过 `path_of` 反查路径。
 
 ```rust
 use pi_rust_outline::inventory::{FileInventory, InventoryEntry, InventoryLookup, VirtualPath};
@@ -47,6 +51,7 @@ use pi_rust_outline::inventory::{FileInventory, InventoryEntry, InventoryLookup,
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let source_dir = VirtualPath::new(0, "src")?;
     let lib = VirtualPath::new(0, "src/lib.rs")?;
+    // 调用方把自动补足的 src 目录作为列齐范围（complete directory scope）。
     let inventory = FileInventory::new(
         [InventoryEntry::File {
             path: lib.clone(),
@@ -61,6 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         inventory.lookup(&lib),
         InventoryLookup::Listed(entry) if entry.is_rust_source()
     ));
+    // 列齐范围（complete directory scope）内的未登记路径可确认缺失。
     let missing = VirtualPath::new(0, "src/cache.rs")?;
     assert_eq!(inventory.lookup(&missing), InventoryLookup::Missing);
     Ok(())

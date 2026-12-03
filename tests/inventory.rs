@@ -107,29 +107,30 @@ fn test_rust_classification_uses_explicit_markers_and_file_names() {
 // @trace 4
 /// `FileInventory::new` 去重并补足祖先目录。
 /// `entries`、`lookup` 和 `path_of` 以独立输入顺序返回同一套条目及其真实借用。
+/// 根标识（root ID）取 `2` 和 `10`，用于区分数值排序与文本排序。
 #[test]
 fn test_inventory_keeps_ordered_entries_and_borrows_its_own_paths() {
     let entries = [
-        file(7, "src/lib.rs", 71, None),
-        file(0, "src/z.rs", 0, None),
-        directory(0, "empty"),
-        file(0, "src/a/中.rs", u64::MAX, Some(true)),
-        directory(0, "src"),
-        file(0, "src/z.rs", 0, None),
-        directory(0, "empty"),
+        file(10, "src/lib.rs", 71, None),
+        file(2, "src/z.rs", 0, None),
+        directory(2, "empty"),
+        file(2, "src/a/中.rs", u64::MAX, Some(true)),
+        directory(2, "src"),
+        file(2, "src/z.rs", 0, None),
+        directory(2, "empty"),
     ];
     let first = FileInventory::new(entries.clone(), []).unwrap();
     let reversed = FileInventory::new(entries.into_iter().rev(), []).unwrap();
     let expected = [
-        directory(0, ""),
-        directory(0, "empty"),
-        directory(0, "src"),
-        directory(0, "src/a"),
-        file(0, "src/a/中.rs", u64::MAX, Some(true)),
-        file(0, "src/z.rs", 0, None),
-        directory(7, ""),
-        directory(7, "src"),
-        file(7, "src/lib.rs", 71, None),
+        directory(2, ""),
+        directory(2, "empty"),
+        directory(2, "src"),
+        directory(2, "src/a"),
+        file(2, "src/a/中.rs", u64::MAX, Some(true)),
+        file(2, "src/z.rs", 0, None),
+        directory(10, ""),
+        directory(10, "src"),
+        file(10, "src/lib.rs", 71, None),
     ];
     for inventory in [&first, &reversed] {
         assert!(inventory.entries().eq(expected.iter()));
@@ -162,8 +163,10 @@ fn test_lookup_uses_complete_directory_scopes_and_path_boundaries() {
 
     let entries = [
         file(0, "src/codec.rs", 0, None),
+        directory(0, "src/codec"),
         directory(0, "empty"),
         directory(1, ""),
+        directory(2, "src/codec"),
     ];
     let waiting = FileInventory::new(entries.clone(), []).unwrap();
     let confirmed =
@@ -184,7 +187,11 @@ fn test_lookup_uses_complete_directory_scopes_and_path_boundaries() {
         InventoryLookup::Missing,
     );
     assert_eq!(
-        confirmed.lookup(&path(2, "src/codec.rs")),
+        confirmed.lookup(&path(2, "src/codec/mod.rs")),
+        InventoryLookup::Unknown,
+    );
+    assert_eq!(
+        confirmed.lookup(&path(3, "src/codec.rs")),
         InventoryLookup::OutsideRoots,
     );
     assert_eq!(
@@ -249,8 +256,8 @@ fn test_inventory_rejects_conflicting_paths_and_file_ids() {
 }
 
 // @trace 7
-/// 无效的列齐范围返回准确路径并保留旧清单可读。
-/// 新清单可保留改名文件的标识，并以同一 `FileVersion::file_id` 关联独立提交的源码。
+/// 无效的列齐范围（complete directory scope）返回准确路径并保留旧清单可读。
+/// 文件改名后，新清单可用同一文件标识（file ID）关联独立提交的 `FileVersion` 源码。
 #[test]
 fn test_inventory_validates_complete_directories_and_keeps_previous_inventory() {
     let source = SourceText::from_bytes(
@@ -287,10 +294,11 @@ fn test_inventory_validates_complete_directories_and_keeps_previous_inventory() 
 }
 
 // @trace 8
-/// 公开错误（error）可按标准错误特征（trait）读取位置或冲突值。
+/// 通过标准错误特征（trait）格式化公开错误（error），核对消息中的位置和冲突值。
 /// 路径标签含换行时，错误消息仍是一行。清单和返回的只读借用满足 `Send + Sync`。
 #[test]
 fn test_error_messages_keep_structured_values_and_results_are_shareable() {
+    /// 通过编译期类型约束核对只读共享所需的特征（trait）。
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<VirtualPath>();
     assert_send_sync::<InventoryEntry>();
@@ -303,12 +311,13 @@ fn test_error_messages_keep_structured_values_and_results_are_shareable() {
 
     let left = path(87, "a\nb.rs");
     let right = path(91, "另一个.rs");
+    let right_label = format!("根 91 的路径 {:?}", right.relative());
     let errors = [
         (
             InventoryError::ConflictingEntry { path: left.clone() },
             vec![
                 "冲突".to_owned(),
-                "87".to_owned(),
+                "根标识 87".to_owned(),
                 format!("{:?}", left.relative()),
             ],
         ),
@@ -319,10 +328,9 @@ fn test_error_messages_keep_structured_values_and_results_are_shareable() {
                 second: right.clone(),
             },
             vec![
-                "38".to_owned(),
-                "\"a\\nb.rs\"".to_owned(),
-                "91".to_owned(),
-                format!("{:?}", right.relative()),
+                "文件标识 38".to_owned(),
+                "根 87 的路径 \"a\\nb.rs\"".to_owned(),
+                right_label,
             ],
         ),
         (
@@ -331,7 +339,7 @@ fn test_error_messages_keep_structured_values_and_results_are_shareable() {
             },
             vec![
                 "列齐".to_owned(),
-                "91".to_owned(),
+                "根标识 91".to_owned(),
                 format!("{:?}", right.relative()),
             ],
         ),

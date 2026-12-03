@@ -47,7 +47,7 @@ impl FileInventory {
     ) -> Result<Self, InventoryError> {
         let mut entries: Vec<_> = entries.into_iter().collect();
         entries.sort_unstable_by(|left, right| left.path().cmp(right.path()));
-        // 相同虚拟路径相邻，先验证显式条目一致，再合并完全相同的声明。
+        // 相同虚拟路径（virtual path）相邻，先验证显式条目一致，再合并完全相同的声明。
         for pair in entries.windows(2) {
             let first = &pair[0];
             let second = &pair[1];
@@ -150,7 +150,7 @@ impl FileInventory {
             return InventoryLookup::Missing;
         }
 
-        // 根已检查。只沿完整的路径段向上查找列齐范围。
+        // 根已检查。只沿完整的路径段向上查找列齐范围（complete directory scope）。
         while let Some(parent) = parent_relative(relative) {
             if parent.is_empty() {
                 break;
