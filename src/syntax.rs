@@ -147,6 +147,26 @@ impl ParsedFile {
     pub fn diagnostics(&self) -> &[SyntaxDiagnostic] {
         &self.diagnostics
     }
+
+    // @trace 7
+    // 为声明提取（declaration extraction）交出同次解析的输入。根句柄共享不可变树，
+    // 原文通过 Arc 共享，同次诊断的副本供提取结果独立持有。该调用同步完成。
+    pub(crate) fn outline_input(&self) -> (Arc<SourceText>, SourceFile, Vec<SyntaxDiagnostic>) {
+        outline_input_inner(&self.source, &self.tree, &self.diagnostics)
+    }
+
+    // @trace 8
+    // 调用方已核对解析键（parse key）及共享源码文本（source text）的对象身份。
+    // 复核非空源码位置（source span），沿包含它的分支下行，到指定层级时检查
+    // 语法种类（syntax kind）及完整范围。失配返回 None，成功结果借用本次解析。
+    pub(crate) fn node_at(
+        &self,
+        span: SourceSpan,
+        depth: usize,
+        kind: ra_ap_syntax::SyntaxKind,
+    ) -> Option<SyntaxElement<'_>> {
+        node_at_inner(&self.source, &self.tree, span, depth, kind)
+    }
 }
 
 impl<'a> SyntaxElement<'a> {
