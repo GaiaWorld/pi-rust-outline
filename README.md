@@ -125,7 +125,7 @@ fn main() -> Result<(), SourceInputError> {
 
 ## 单文件大纲（file outline）与按需定位（on-demand lookup）
 
-只有源码时，使用 `outline::FileOutline::parse(source, edition)`。已有 `ParsedFile` 时，使用 `FileOutline::from_parsed(&parsed)` 复用同次解析。单文件大纲（file outline）共享原文，独立保存声明摘要和同次语法诊断（syntax diagnostic）的副本。释放原解析结果（parse result）后仍可遍历（traversal）并读取诊断。
+只有源码时，使用 `outline::FileOutline::parse(source, edition)`。已有 `ParsedFile` 时，使用 `FileOutline::from_parsed(&parsed)` 复用同次解析。单文件大纲（file outline）共享原文，独立保存声明摘要和同次语法诊断（syntax diagnostic）的副本。释放原解析结果（parse result）后，仍可遍历（traversal）并读取语法诊断（syntax diagnostic）。
 
 用 `roots()` 读取顶层的大纲条目（outline node），或用 `nodes()` 按源码顺序读取全部。`children()`、`descendants()` 和 `parent()` 访问词法归属。名称、显式属性（attribute）、可见性（visibility）、签名（signature）和主体（body）的源码位置（source span）可供 `outline.source().slice(span)` 读取原文。含语法错误时，可读取已经确认的大纲条目（outline node）和 `diagnostics()`。
 

@@ -9,7 +9,7 @@ fn extract_inner(
 ) -> (Vec<OutlineRecord>, Vec<ByteRange>, usize) {
     let mut attributes: Vec<_> = tree
         .attrs()
-        // 语法错误恢复（error recovery）可能把孤立外层属性留在文件根下。
+        // 语法错误恢复（error recovery）可能把孤立外层属性（outer attribute）留在文件根下。
         // 只有内层属性（inner attribute）归属整个文件。
         .filter(|attribute| attribute.kind().is_inner())
         .filter_map(|attribute| ast_range(source, Some(attribute)))
@@ -166,7 +166,7 @@ fn outline_record(
             let mut trees = node.children().filter_map(ast::TokenTree::cast);
             let first = trees.next();
             // 括号开头的第一棵词元树（token tree）是参数。即使缺失下一棵树，
-            // 参数仍属于签名（signature）。花括号开头的唯一词元树是主体（body）。
+            // 参数仍属于签名（signature）。花括号开头的唯一词元树（token tree）是主体（body）。
             let body = if first
                 .as_ref()
                 .is_some_and(|tree| tree.l_paren_token().is_some())
@@ -186,7 +186,7 @@ fn outline_record(
             ast_range(source, call.token_tree())
         }
         SyntaxKind::BLOCK_EXPR => {
-            // 函数体已有函数条目承接。签名（signature）里更深的块保留自己的词法作用域。
+            // 函数体已有函数条目承接。签名（signature）中的内层块各自作为词法容器（lexical container）。
             if node
                 .parent()
                 .is_some_and(|parent| parent.kind() == SyntaxKind::FN)
