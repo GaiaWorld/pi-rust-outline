@@ -2,7 +2,7 @@
 
 本库的目标是生成和比较 Rust 源码的具体语法树（CST）和模块大纲（module outline）。当前版本提供整文件接收、分块接收、UTF-8 编码（encoding）校验和源码位置（source span）读取。
 
-目标平台为 Linux、Windows 和 `wasm32-unknown-unknown`。本库使用 Rust 2021。源码输入已使用默认工具链（toolchain）的 `rustc 1.99.0-nightly (eff8269f7)`，在 Linux、Windows 原生环境和浏览器专用工作线程（Dedicated Web Worker）通过运行测试。最低支持 Rust 版本（MSRV）随发布验证（release verification）确定。
+目标平台为 Linux、Windows 和 `wasm32-unknown-unknown`。本库使用 Rust 2021。源码输入已使用默认工具链（toolchain）的 `rustc 1.99.0-nightly (eff8269f7)`，在 Linux、Windows 原生环境和浏览器专用工作线程（Dedicated Web Worker）通过运行测试。单文件解析（single-file parsing）已通过 Linux 和浏览器的运行测试。Windows MSVC 已通过交叉编译检查，原生运行验证待完成。最低支持 Rust 版本（MSRV）随发布验证（release verification）确定。
 
 ## 使用前须了解的术语
 
@@ -12,7 +12,7 @@
 
 ## Cargo 功能开关（feature）
 
-默认构建提供源码输入。启用 `syntax` 功能开关（feature）可解析单文件（single-file parsing），使用固定版 `ra_ap_syntax 0.0.369`。解析器（parser）要求 Rust 1.98 或更高版本。
+默认构建提供源码输入。启用 `syntax` 功能开关（feature）可使用单文件解析（single-file parsing），依赖固定版 `ra_ap_syntax 0.0.369`。解析器（parser）要求 Rust 1.98 或更高版本。
 
 启用 `syntax` 时，在最终应用的 `Cargo.toml` 中使用以下配置。
 
@@ -32,6 +32,8 @@ rustflags = ["--cfg", "no_salsa_async_drops"]
 ```
 
 参数须同时到达本库和解析器（parser）依赖。在缺少该参数时，本库的解析模块（module）会报告编译错误。
+
+生成启用 `syntax` 的文档时，也将 `--cfg no_salsa_async_drops` 合入 `RUSTDOCFLAGS`。
 
 ## 接收源码
 

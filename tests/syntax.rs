@@ -15,23 +15,28 @@ fn parse_text(version: FileVersion, raw: &str, edition: RustEdition) -> ParsedFi
     ParsedFile::parse(Arc::new(text), edition)
 }
 
-/// 通过 `root` 和 `children` 记录元素的顺序、种类及有效范围，供两份结果逐项比对。
-fn tree_elements(file: &ParsedFile) -> Vec<(bool, String, SourceSpan)> {
-    fn visit(element: SyntaxElement<'_>, elements: &mut Vec<(bool, String, SourceSpan)>) {
+/// 通过 `root` 和 `children` 记录元素的顺序、层级、种类及有效范围，供两份结果逐项比对。
+fn tree_elements(file: &ParsedFile) -> Vec<(usize, bool, String, SourceSpan)> {
+    /// 在先序记录中加入深度（depth），区分原文位置相同但父子关系不同的元素。
+    fn visit(
+        element: SyntaxElement<'_>,
+        depth: usize,
+        elements: &mut Vec<(usize, bool, String, SourceSpan)>,
+    ) {
         let is_token = element.is_token();
         let span = element.span().expect("语法元素的原始位置有效");
-        elements.push((is_token, element.kind_name(), span));
+        elements.push((depth, is_token, element.kind_name(), span));
         if is_token {
             assert!(element.children().next().is_none());
             return;
         }
         for child in element.children() {
-            visit(child, elements);
+            visit(child, depth + 1, elements);
         }
     }
 
     let mut elements = Vec::new();
-    visit(file.root(), &mut elements);
+    visit(file.root(), 0, &mut elements);
     elements
 }
 
@@ -64,8 +69,8 @@ fn test_empty_and_comment_only_files_keep_readable_roots() {
     assert_eq!(
         elements,
         [
-            (false, "SOURCE_FILE".into(), span),
-            (true, "COMMENT".into(), span)
+            (0, false, "SOURCE_FILE".into(), span),
+            (1, true, "COMMENT".into(), span)
         ]
     );
     assert_eq!(file.source().slice(span), Some(text));
@@ -74,7 +79,7 @@ fn test_empty_and_comment_only_files_keep_readable_roots() {
 
 // @trace 2
 /// 用 `SourceText::slice` 回放具体语法树（CST）的有序叶子词元（leaf token）。
-/// 对所有字节切分点和两种声明长度，比较完整树与诊断，覆盖中文、BOM、CRLF、
+/// 对所有字节切分点和两种声明长度（declared length），比较完整树与诊断，覆盖中文、BOM、CRLF、
 /// 解释器声明（shebang）及可恢复语法错误。
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn test_complete_and_chunked_parse_preserve_original_tree() {
@@ -92,7 +97,7 @@ fn test_complete_and_chunked_parse_preserve_original_tree() {
         let complete = parse_text(version, raw, RustEdition::Rust2021);
         let elements = tree_elements(&complete);
         let mut reconstructed = String::new();
-        for (is_token, _, span) in &elements {
+        for (_, is_token, _, span) in &elements {
             let text = complete.source().slice(*span).expect("位置属于本次原文");
             if *is_token {
                 assert_eq!(span.start_byte() as usize, reconstructed.len());
@@ -104,13 +109,13 @@ fn test_complete_and_chunked_parse_preserve_original_tree() {
         assert_eq!(reconstructed.as_bytes(), bytes);
         assert!(elements
             .iter()
-            .any(|(token, kind, _)| *token && kind == "WHITESPACE"));
+            .any(|(_, token, kind, _)| *token && kind == "WHITESPACE"));
         if index == 0 {
             assert!(!complete.diagnostics().is_empty());
         } else {
             assert!(elements
                 .iter()
-                .any(|(token, kind, _)| *token && kind == "SHEBANG"));
+                .any(|(_, token, kind, _)| *token && kind == "SHEBANG"));
             assert!(complete.diagnostics().is_empty());
         }
         for declared_length in [Some(length), None] {
@@ -204,7 +209,9 @@ fn test_lexical_and_tree_diagnostics_keep_original_order() {
             ),
         ]
     );
-    assert!(tree_elements(&file).contains(&(true, "COMMENT".into(), comment_span)));
+    assert!(tree_elements(&file)
+        .iter()
+        .any(|(_, token, kind, span)| *token && kind == "COMMENT" && *span == comment_span));
     assert_eq!(file.source().slice(comment_span), Some("/* 未闭合"));
 }
 
@@ -233,6 +240,36 @@ fn test_eof_diagnostic_keeps_zero_width_position() {
 /// 从同一共享的源码文本（source text）得到不同的解析结果，释放一份后原结果仍可读取。
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn test_edition_and_file_version_keep_results_independent() {
+    let legacy_version = FileVersion {
+        file_id: 7,
+        revision: 0,
+    };
+    let legacy = "fn async() {}";
+    let legacy_2015 = parse_text(legacy_version, legacy, RustEdition::Rust2015);
+    let legacy_2018 = parse_text(legacy_version, legacy, RustEdition::Rust2018);
+    assert!(legacy_2015.diagnostics().is_empty());
+    assert!(!legacy_2018.diagnostics().is_empty());
+
+    // 固定版上游对 k# 前缀在 2018 和 2021 使用不同词法（lexical）分支。
+    let prefix_version = FileVersion {
+        file_id: 8,
+        revision: 0,
+    };
+    let prefix = "fn one() { let _ = k#unknown_edition_keyword; }";
+    let prefix_2018 = parse_text(prefix_version, prefix, RustEdition::Rust2018);
+    let prefix_2021 = parse_text(prefix_version, prefix, RustEdition::Rust2021);
+    let is_forced_keyword_error = |diagnostic: &pi_rust_outline::syntax::SyntaxDiagnostic| {
+        diagnostic.message() == "invalid forced keyword"
+    };
+    assert!(!prefix_2018
+        .diagnostics()
+        .iter()
+        .any(is_forced_keyword_error));
+    assert!(prefix_2021
+        .diagnostics()
+        .iter()
+        .any(is_forced_keyword_error));
+
     let version = FileVersion {
         file_id: 6,
         revision: 0,
@@ -264,6 +301,7 @@ fn test_edition_and_file_version_keep_results_independent() {
         .any(|diagnostic| diagnostic.span() == Some(position)));
 
     let old_root = old.root().span().unwrap();
+    let old_elements = tree_elements(&old);
     let newer_version = FileVersion {
         file_id: 6,
         revision: 1,
@@ -279,6 +317,7 @@ fn test_edition_and_file_version_keep_results_independent() {
     assert_eq!(newer.source().slice(old_root), None);
     drop(alternative);
     assert_eq!(Arc::strong_count(&source), 2);
+    assert_eq!(tree_elements(&old), old_elements);
     assert_eq!(old.source().slice(old_root), Some("fn gen() {}"));
     assert_eq!(
         newer.source().slice(newer.root().span().unwrap()),
