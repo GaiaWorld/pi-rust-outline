@@ -1,5 +1,5 @@
 //! 通过公开接口（API）验证虚拟路径（virtual path）与文件清单（inventory）。
-//! 夹具（fixture）在内存中构造，目录范围由各用例显式提交。
+//! 夹具（fixture）在内存中构造，列齐范围（complete directory scope）由各用例显式提交。
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -153,7 +153,7 @@ fn test_inventory_keeps_ordered_entries_and_borrows_its_own_paths() {
 
 // @trace 5
 /// `lookup` 以目录子树为列齐范围（complete directory scope），区分缺失、未知与未登记的根。
-/// 空清单、空目录、推导目录和相似路径前缀各自有明确结果。
+/// 空的文件清单（inventory）、空目录、推导目录和相似路径前缀各自有明确结果。
 #[test]
 fn test_lookup_uses_complete_directory_scopes_and_path_boundaries() {
     let empty = FileInventory::new([], []).unwrap();
@@ -256,8 +256,8 @@ fn test_inventory_rejects_conflicting_paths_and_file_ids() {
 }
 
 // @trace 7
-/// 无效的列齐范围（complete directory scope）返回准确路径并保留旧清单可读。
-/// 文件改名后，新清单可用同一文件标识（file ID）关联独立提交的 `FileVersion` 源码。
+/// 无效的列齐范围（complete directory scope）返回准确路径，先前的 `FileInventory` 仍可读。
+/// 文件改名后，新的 `FileInventory` 可按同一 `FileVersion::file_id` 关联独立提交的源码文本（source text）。
 #[test]
 fn test_inventory_validates_complete_directories_and_keeps_previous_inventory() {
     let source = SourceText::from_bytes(
@@ -295,7 +295,7 @@ fn test_inventory_validates_complete_directories_and_keeps_previous_inventory() 
 
 // @trace 8
 /// 通过标准错误特征（trait）格式化公开错误（error），核对消息中的位置和冲突值。
-/// 路径标签含换行时，错误消息仍是一行。清单和返回的只读借用满足 `Send + Sync`。
+/// 错误消息单行显示含换行的路径。文件清单（inventory）和返回的只读借用满足 `Send + Sync`。
 #[test]
 fn test_error_messages_keep_structured_values_and_results_are_shareable() {
     /// 通过编译期类型约束核对只读共享所需的特征（trait）。
