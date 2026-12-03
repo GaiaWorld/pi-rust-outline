@@ -65,7 +65,7 @@ impl FileInventory {
             entries.sort_unstable_by(|left, right| left.path().cmp(right.path()));
         }
 
-        // 只在顺序固定后记录条目索引（index），避免构造过程使位置失效。
+        // 顺序固定后才向索引（index）写入 entries 的位置，确保借用定位准确。
         let mut by_file_id = BTreeMap::new();
         for (index, entry) in entries.iter().enumerate() {
             if let InventoryEntry::File { path, file_id, .. } = entry {
@@ -115,11 +115,11 @@ impl FileInventory {
                             path: ancestor.path().clone(),
                         });
                     }
-                    // 显式祖先的路径前缀更短，已经先于当前条目校验并补齐。
+                    // 显式祖先的路径前缀更短，已经校验并补齐。
                     break;
                 }
                 if !inferred.insert((root_id, parent)) {
-                    // 已推导的目录及其祖先在此前的条目中已经处理。
+                    // 此前处理的路径已补足该目录及其祖先。
                     break;
                 }
                 relative = parent;

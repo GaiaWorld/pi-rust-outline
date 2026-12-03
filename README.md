@@ -41,7 +41,7 @@ rustflags = ["--cfg", "no_salsa_async_drops"]
 
 用 `InventoryEntry` 登记文件和空目录，构造时会自动补足祖先目录。文件的显式 Rust 标记优先，使用 `None` 时按文件名末段的小写 `.rs` 后缀判定。
 
-`FileInventory::new` 可接收列齐范围（complete directory scope），每个范围覆盖一个已登记或自动补足的目录及其子树。完全一致的条目合并。`InventoryError` 报告路径冲突、文件标识（file ID）冲突和无效的列齐范围（complete directory scope），并包含涉及的路径或标识。
+`FileInventory::new` 可接收列齐范围（complete directory scope），每个范围覆盖一个已登记或自动补足的目录及其子树。完全一致的清单条目（inventory entry）合并。`InventoryError` 报告路径冲突、文件标识（file ID）冲突和无效的列齐范围（complete directory scope），并包含涉及的路径或标识。
 
 `lookup` 返回已列出（listed）、确认缺失（missing）、未知（unknown）或未登记的根（outside roots）。 `entries` 按根标识（root ID）和路径遍历（traversal）。可用同一文件标识（file ID）提交源码，并通过 `path_of` 反查路径。
 

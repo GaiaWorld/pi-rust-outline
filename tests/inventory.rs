@@ -106,7 +106,8 @@ fn test_rust_classification_uses_explicit_markers_and_file_names() {
 
 // @trace 4
 /// `FileInventory::new` 去重并补足祖先目录。
-/// `entries`、`lookup` 和 `path_of` 以独立输入顺序返回同一套条目及其真实借用。
+/// 不同输入顺序保留相同的清单条目（inventory entry）。
+/// `entries`、`lookup` 和 `path_of` 可借用相应的同一对象。
 /// 根标识（root ID）取 `2` 和 `10`，用于区分数值排序与文本排序。
 #[test]
 fn test_inventory_keeps_ordered_entries_and_borrows_its_own_paths() {
