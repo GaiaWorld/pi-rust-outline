@@ -30,6 +30,10 @@ use crate::source::{FileVersion, SourceSpan, SourceText};
 
 // @trace 1
 /// Rust 版本（edition），用于显式选择解析规则。
+///
+/// 外部调用方可以直接选择已知变体（variant）。列齐当前变体后，`match`
+/// 仍需要通配分支（wildcard arm），用以处理后续新增的 Rust 版本（edition）。
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum RustEdition {
     /// 使用 Rust 2015 的解析规则。
@@ -94,12 +98,18 @@ impl ParsedFile {
     /// 按 `edition` 同步解析一份已完成的 `source`。
     ///
     /// 结果接收该共享源码文本（source text）的持有权。空文本也可以解析。
-    /// 语法错误随结果中的语法诊断返回，具体语法树（CST）仍可读取。
+    /// 可恢复的语法错误随语法诊断（syntax diagnostic）返回。
+    /// 具体语法树（CST）仍可读取。
     /// 此调用在当前线程完成整文件工作。请在提交源码时用字节上限（byte limit）
     /// 约束文件大小，并在文件之间安排预算（budget）或取消（cancellation）。
     ///
     /// 构建须满足模块文档的同步释放（synchronous drop）和追踪（tracing）条件。
     /// 原文借用用于本次解析，内存随树和诊断的实际大小增长。
+    ///
+    /// # 恐慌（Panics）
+    ///
+    /// 上游解析器（parser）的内部断言（assertion）失败时可能触发恐慌（panic）。
+    /// 资源耗尽遵循分配器（allocator）和构建配置。
     pub fn parse(source: Arc<SourceText>, edition: RustEdition) -> Self {
         let tree = parse_inner(source.text(), edition);
         let diagnostics = collect_diagnostics(&source, &tree);
