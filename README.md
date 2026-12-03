@@ -2,7 +2,7 @@
 
 本库的目标是生成和比较 Rust 源码的具体语法树（CST）和模块大纲（module outline）。当前版本提供整文件接收、分块接收、UTF-8 编码（encoding）校验和源码位置（source span）读取。
 
-目标平台为 Linux、Windows 和 `wasm32-unknown-unknown`。本库使用 Rust 2021。源码输入已使用默认工具链（toolchain）的 `rustc 1.99.0-nightly (eff8269f7)`，在 Linux、Windows 原生环境和浏览器专用工作线程（Dedicated Web Worker）通过运行测试。单文件解析（single-file parsing）已通过 Linux 和浏览器的运行测试。Windows MSVC 已通过交叉编译检查，原生运行验证待完成。最低支持 Rust 版本（MSRV）随发布验证（release verification）确定。
+目标平台为 Linux、Windows 和 `wasm32-unknown-unknown`。本库使用 Rust 2021。源码输入和单文件解析（single-file parsing）已使用默认工具链（toolchain）的 `rustc 1.99.0-nightly (eff8269f7)`，在 Linux、Windows 原生环境和浏览器专用工作线程（Dedicated Web Worker）通过运行测试。最低支持 Rust 版本（MSRV）随发布验证（release verification）确定。
 
 ## 使用前须了解的术语
 
