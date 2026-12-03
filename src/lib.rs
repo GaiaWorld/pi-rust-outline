@@ -1,6 +1,8 @@
 #![doc = include_str!("../README.md")]
 #![doc(html_no_source)]
 
+#[cfg(feature = "syntax")]
+pub mod directory;
 pub mod inventory;
 #[cfg(feature = "syntax")]
 pub mod outline;
