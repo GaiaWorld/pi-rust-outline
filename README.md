@@ -1,6 +1,6 @@
 # pi-rust-outline
 
-本库的目标是生成和比较 Rust 源码的具体语法树（CST）和模块大纲（module outline）。当前版本提供整文件接收、分块接收、UTF-8 编码（encoding）校验和源码位置（source span）读取。
+本库的目标是生成和比较 Rust 源码的具体语法树（CST）和模块大纲（module outline）。当前版本提供整文件和分块接收、UTF-8 编码（encoding）校验、源码位置（source span）读取、单文件解析（single-file parsing）和单文件大纲（file outline）。
 
 目标平台为 Linux、Windows 和 `wasm32-unknown-unknown`。本库使用 Rust 2021。源码输入和单文件解析（single-file parsing）已使用默认工具链（toolchain）的 `rustc 1.99.0-nightly (eff8269f7)`，在 Linux、Windows 原生环境和浏览器专用工作线程（Dedicated Web Worker）通过运行测试。最低支持 Rust 版本（MSRV）随发布验证（release verification）确定。
 
@@ -12,7 +12,7 @@
 
 ## Cargo 功能开关（feature）
 
-默认构建提供源码输入。启用 `syntax` 功能开关（feature）可使用单文件解析（single-file parsing），依赖固定版 `ra_ap_syntax 0.0.369`。解析器（parser）要求 Rust 1.98 或更高版本。
+默认构建提供源码输入。启用 `syntax` 功能开关（feature）可使用单文件解析（single-file parsing）及单文件大纲（file outline），依赖固定版 `ra_ap_syntax 0.0.369`。解析器（parser）要求 Rust 1.98 或更高版本。
 
 启用 `syntax` 时，在最终应用的 `Cargo.toml` 中使用以下配置。
 
@@ -117,6 +117,50 @@ fn main() -> Result<(), SourceInputError> {
     for diagnostic in parsed.diagnostics() {
         println!("{:?} {}", diagnostic.span(), diagnostic.message());
     }
+    Ok(())
+}
+# #[cfg(not(feature = "syntax"))]
+# fn main() {}
+```
+
+## 读取单文件大纲与按需定位
+
+只有源码时，使用 `outline::FileOutline::parse(source, edition)`。已有 `ParsedFile` 时，使用 `FileOutline::from_parsed(&parsed)` 复用同次解析。大纲（outline）共享原文，独立保存声明摘要和同次语法诊断（syntax diagnostic）的副本。因此，释放原解析结果（parse result）后仍可遍历大纲并读取诊断。
+
+用 `roots()` 读取顶层条目，或用 `nodes()` 按源码顺序读取全部条目。`children()`、`descendants()` 和 `parent()` 访问条目的词法归属。名称、显式属性（attribute）、可见性（visibility）、签名（signature）和主体（body）可从条目读取。位置可用时，用 `outline.source().slice(span)` 借用原文。含语法错误时，可读取已经确认的条目和 `diagnostics()`。
+
+需要查看某个条目的具体语法树（CST）时，调用 `node.syntax(&parsed)`。它比较解析键（parse key）和两边实际共享的源码文本（source text），返回该解析结果中的确切语法元素（syntax element）。手边只有大纲时，可用 `outline.parse_syntax()` 按同一份原文和 Rust 版本（edition）显式重建，再用重建结果定位不同条目。
+
+```rust
+# #[cfg(feature = "syntax")]
+use std::sync::Arc;
+# #[cfg(feature = "syntax")]
+use pi_rust_outline::outline::{FileOutline, ModuleForm, OutlineNodeKind};
+# #[cfg(feature = "syntax")]
+use pi_rust_outline::source::{FileVersion, SourceText};
+# #[cfg(feature = "syntax")]
+use pi_rust_outline::syntax::{ParsedFile, RustEdition};
+
+# #[cfg(feature = "syntax")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let version = FileVersion {
+        file_id: 2,
+        revision: 0,
+    };
+    let bytes = "mod 数据;\nfn broken() { let _ =; }".as_bytes().to_vec();
+    let source = SourceText::from_bytes(version, bytes, 1024)?;
+    let parsed = ParsedFile::parse(Arc::new(source), RustEdition::Rust2021);
+    let outline = FileOutline::from_parsed(&parsed);
+    let module = outline.roots().next().expect("顶层模块");
+
+    assert!(matches!(
+        module.kind(),
+        OutlineNodeKind::Module(ModuleForm::OutOfLine)
+    ));
+    let element = module.syntax(&parsed)?;
+    assert_eq!(element.span(), module.span());
+    assert_eq!(element.span().and_then(|span| outline.source().slice(span)), Some("mod 数据;"));
+    assert!(!outline.diagnostics().is_empty());
     Ok(())
 }
 # #[cfg(not(feature = "syntax"))]

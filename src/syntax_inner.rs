@@ -60,31 +60,46 @@ fn children_inner<'a>(
 }
 
 fn outline_input_inner(
-    _source: &Arc<SourceText>,
-    _tree: &Parse<SourceFile>,
-    _diagnostics: &[SyntaxDiagnostic],
+    source: &Arc<SourceText>,
+    tree: &Parse<SourceFile>,
+    diagnostics: &[SyntaxDiagnostic],
 ) -> (Arc<SourceText>, SourceFile, Vec<SyntaxDiagnostic>) {
-    todo!(
-        "目标　为 ParsedFile::outline_input 交出同一次解析的声明提取输入。
-前提　source、tree 和 diagnostics 均由同一个 ParsedFile 持有。
-行为　共享 Arc 原文，调用 Parse::tree 取得同一底层树的带类型根。按已有顺序复制诊断消息及可用位置。
-边界　保持输入的解析结果，复制量随诊断内容增长。
-验证　通过 FileOutline::from_parsed 核对同源原文、原诊断顺序和释放 ParsedFile 后的独立读取。"
-    )
+    // 共享原文和同一底层树。大纲独立持有同次语法诊断（syntax diagnostic），
+    // 逐个复制已收集的消息和位置，避免重新执行树验证（tree validation）。
+    let diagnostics = diagnostics
+        .iter()
+        .map(|diagnostic| SyntaxDiagnostic {
+            message: diagnostic.message.clone(),
+            span: diagnostic.span,
+        })
+        .collect();
+    (Arc::clone(source), tree.tree(), diagnostics)
 }
 
 fn node_at_inner<'a>(
-    _source: &'a SourceText,
-    _tree: &Parse<SourceFile>,
-    _span: SourceSpan,
-    _depth: usize,
-    _kind: ra_ap_syntax::SyntaxKind,
+    source: &'a SourceText,
+    tree: &Parse<SourceFile>,
+    span: SourceSpan,
+    depth: usize,
+    kind: ra_ap_syntax::SyntaxKind,
 ) -> Option<SyntaxElement<'a>> {
-    todo!(
-        "目标　为 ParsedFile::node_at 读取已提供位置和层级的确切节点。
-前提　调用方核对解析键（parse key）和共享源码文本（source text）的对象身份。depth 按具体语法树（CST）的根为零。
-行为　以 SourceText 校验文件版本（file version）及非空范围，逐层沿用固定版 Rowan 的范围二分查找（binary search）选取包含目标的直接节点。到达指定层级后比较完整范围和种类。
-边界　范围无效、路径不可达或节点不匹配均返回 None。成功的 SyntaxElement 借用 source。
-验证　从 OutlineNode::syntax 核对同范围的祖孙节点、错误恢复节点及范围不可确认时的结果。"
-    )
+    if span.start_byte() == span.end_byte() {
+        return None;
+    }
+    source.slice(span)?;
+    let range = ra_ap_syntax::TextRange::new(span.start_byte().into(), span.end_byte().into());
+    let mut node = tree.syntax_node();
+    if !node.text_range().contains_range(range) {
+        return None;
+    }
+
+    // Rowan 的范围二分查找（binary search）在每层选取包含整段非空位置的子项。
+    // 同一范围可同时属于祖先及后代，须到指定层级再核对语法种类（syntax kind）。
+    for _ in 0..depth {
+        node = node.child_or_token_at_range(range)?.into_node()?;
+    }
+    (node.kind() == kind && node.text_range() == range).then_some(SyntaxElement {
+        source,
+        element: ParserElement::Node(node),
+    })
 }

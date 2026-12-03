@@ -1,131 +1,420 @@
+use ra_ap_syntax::{
+    ast::{self, HasAttrs, HasName},
+    AstNode, SyntaxNode, TextRange, WalkEvent,
+};
+
 fn extract_inner(
-    _source: &SourceText,
-    _tree: &SourceFile,
+    source: &SourceText,
+    tree: &SourceFile,
 ) -> (Vec<OutlineRecord>, Vec<ByteRange>, usize) {
-    todo!(
-        "目标　从同次带类型的抽象语法树（AST）提取声明记录及显式属性。
-前提　source 和 tree 对应同一份原始 UTF-8 字节及同次解析。
-行为　先收集文件属性，然后按源码顺序发出上级及下级记录。为每条记录保存有效父级和排他子树终点。
-范围　按语法角色保存整体、名称、可见性、属性、签名及主体。结构可识别而字段残缺时仍保留条目和已有证据。
-边界　只保留原始范围和语法事实，不延长语法树持有。文件属性的排他终点标明共享属性表的文件前缀。
-验证　对含同名声明、嵌套块、组导入、残缺模块、宏参数和元组结构体 where 的输入核对两种构造入口。"
-    )
+    let mut attributes: Vec<_> = tree
+        .attrs()
+        .filter_map(|attribute| ast_range(source, Some(attribute)))
+        .collect();
+    let file_attribute_end = attributes.len();
+    let mut records: Vec<OutlineRecord> = Vec::new();
+    let mut parents: Vec<usize> = Vec::new();
+    let mut depth = 0;
+
+    // Rowan 按具体语法树（CST）发出进入和离开事件。只将大纲条目放入父级栈，
+    // 语法包装节点上的深度仍参与之后的精确定位。
+    for event in tree.syntax().preorder() {
+        match event {
+            WalkEvent::Enter(node) => {
+                if let Some(record) = outline_record(
+                    source,
+                    &node,
+                    parents.last().copied(),
+                    depth,
+                    &mut attributes,
+                ) {
+                    parents.push(records.len());
+                    records.push(record);
+                }
+                depth += 1;
+            }
+            WalkEvent::Leave(_) => {
+                depth -= 1;
+                let Some(index) = parents.last().copied() else {
+                    continue;
+                };
+                if records[index].syntax_depth != depth {
+                    continue;
+                }
+                parents.pop();
+                if records[index].syntax_kind == SyntaxKind::BLOCK_EXPR
+                    && records.len() == index + 1
+                {
+                    // 块作用域（block scope）仅为需要归属的下级保留。无下级的块
+                    // 位于两个表的末尾，可以撤去且不改变已交付记录的相对位置。
+                    attributes.truncate(records[index].attributes.start);
+                    records.pop();
+                } else {
+                    records[index].subtree_end = records.len();
+                }
+            }
+        }
+    }
+    (records, attributes, file_attribute_end)
+}
+
+fn outline_record(
+    source: &SourceText,
+    node: &SyntaxNode,
+    parent: Option<usize>,
+    syntax_depth: usize,
+    attributes: &mut Vec<ByteRange>,
+) -> Option<OutlineRecord> {
+    let syntax_kind = node.kind();
+    let mut kind_fields = OutlineKindFields {
+        module_form: None,
+        use_tree_form: None,
+        trait_alias: false,
+        path: None,
+        alias: None,
+        for_span: None,
+        trait_span: None,
+        self_type_span: None,
+    };
+    let body = match syntax_kind {
+        SyntaxKind::MODULE => {
+            let module = ast::Module::cast(node.clone())?;
+            let items = module.item_list();
+            kind_fields.module_form = Some(if items.is_some() {
+                ModuleForm::Inline
+            } else if module.semicolon_token().is_some() {
+                ModuleForm::OutOfLine
+            } else {
+                ModuleForm::Incomplete
+            });
+            ast_range(source, items)
+        }
+        SyntaxKind::FN => ast_range(source, ast::Fn::cast(node.clone())?.body()),
+        SyntaxKind::STRUCT | SyntaxKind::UNION | SyntaxKind::VARIANT => {
+            // 花括号字段列表属于主体（body）。元组字段列表保留在原始签名（signature）内。
+            ast_range(source, node.children().find_map(ast::RecordFieldList::cast))
+        }
+        SyntaxKind::ENUM => ast_range(source, ast::Enum::cast(node.clone())?.variant_list()),
+        SyntaxKind::TRAIT => {
+            let declaration = ast::Trait::cast(node.clone())?;
+            kind_fields.trait_alias = declaration.eq_token().is_some();
+            ast_range(source, declaration.assoc_item_list())
+        }
+        SyntaxKind::IMPL => {
+            let implementation = ast::Impl::cast(node.clone())?;
+            kind_fields.for_span = implementation
+                .for_token()
+                .and_then(|token| byte_range(source, token.text_range()));
+            kind_fields.trait_span = ast_range(source, implementation.trait_());
+            kind_fields.self_type_span = ast_range(source, implementation.self_ty());
+            ast_range(source, implementation.assoc_item_list())
+        }
+        SyntaxKind::CONST => ast_range(source, ast::Const::cast(node.clone())?.body()),
+        SyntaxKind::STATIC => ast_range(source, ast::Static::cast(node.clone())?.body()),
+        SyntaxKind::USE_TREE => {
+            let branch = ast::UseTree::cast(node.clone())?;
+            let path = branch.path();
+            let group = branch.use_tree_list();
+            kind_fields.use_tree_form = Some(if group.is_some() {
+                UseTreeForm::Group
+            } else if branch.star_token().is_some() {
+                UseTreeForm::Glob
+            } else if path
+                .as_ref()
+                .and_then(ast::Path::segment)
+                .and_then(|segment| segment.name_ref())
+                .is_some()
+            {
+                UseTreeForm::Path
+            } else {
+                UseTreeForm::Incomplete
+            });
+            kind_fields.path = ast_range(source, path);
+            kind_fields.alias = branch.rename().map(|rename| alias_range(source, rename));
+            ast_range(source, group)
+        }
+        SyntaxKind::EXTERN_CRATE => {
+            let declaration = ast::ExternCrate::cast(node.clone())?;
+            kind_fields.path = ast_range(source, declaration.name_ref());
+            kind_fields.alias = declaration
+                .rename()
+                .map(|rename| alias_range(source, rename));
+            None
+        }
+        SyntaxKind::EXTERN_BLOCK => ast_range(
+            source,
+            ast::ExternBlock::cast(node.clone())?.extern_item_list(),
+        ),
+        SyntaxKind::MACRO_DEF => {
+            let mut trees = node.children().filter_map(ast::TokenTree::cast);
+            let first = trees.next();
+            // 括号开头的第一棵词元树（token tree）是参数。即使缺失下一棵树，
+            // 参数也仍属于签名。花括号开头的唯一词元树则是宏主体。
+            let body = if first
+                .as_ref()
+                .is_some_and(|tree| tree.l_paren_token().is_some())
+            {
+                trees.next()
+            } else {
+                first
+            };
+            ast_range(source, body)
+        }
+        SyntaxKind::MACRO_RULES => {
+            ast_range(source, ast::MacroRules::cast(node.clone())?.token_tree())
+        }
+        SyntaxKind::MACRO_CALL => {
+            let call = ast::MacroCall::cast(node.clone())?;
+            kind_fields.path = ast_range(source, call.path());
+            ast_range(source, call.token_tree())
+        }
+        SyntaxKind::BLOCK_EXPR => {
+            // 函数体已有函数条目承接。同一函数签名中更深的块仍有自己的词法作用域。
+            if node
+                .parent()
+                .is_some_and(|parent| parent.kind() == SyntaxKind::FN)
+            {
+                return None;
+            }
+            ast_range(source, ast::BlockExpr::cast(node.clone())?.stmt_list())
+        }
+        SyntaxKind::RECORD_FIELD
+        | SyntaxKind::TUPLE_FIELD
+        | SyntaxKind::TYPE_ALIAS
+        | SyntaxKind::USE => None,
+        _ => return None,
+    };
+    let start_attribute = attributes.len();
+    if let Some(owner) = ast::AnyHasAttrs::cast(node.clone()) {
+        attributes.extend(
+            ast::attrs_including_inner(&owner)
+                .filter_map(|attribute| ast_range(source, Some(attribute))),
+        );
+    }
+    if let Some(statements) = ast::BlockExpr::cast(node.clone()).and_then(|block| block.stmt_list())
+    {
+        // 独立块的内层显式属性（attribute）在语句列表下。
+        attributes.extend(
+            statements
+                .attrs()
+                .filter(|attribute| attribute.kind().is_inner())
+                .filter_map(|attribute| ast_range(source, Some(attribute))),
+        );
+    }
+    Some(OutlineRecord {
+        parent,
+        subtree_end: 0,
+        syntax_depth,
+        syntax_kind,
+        span: byte_range(source, node.text_range()),
+        name: declaration_name(source, node, kind_fields.path.as_ref()),
+        visibility: ast_range(source, node.children().find_map(ast::Visibility::cast)),
+        attributes: start_attribute..attributes.len(),
+        signature: signature_range(source, node, body.as_ref()),
+        body,
+        kind_fields,
+    })
+}
+
+fn declaration_name(
+    source: &SourceText,
+    node: &SyntaxNode,
+    path: Option<&ByteRange>,
+) -> OutlineNameRange {
+    if node.kind() == SyntaxKind::EXTERN_CRATE {
+        let span = path.filter(|range| !range.is_empty()).cloned();
+        return OutlineNameRange {
+            missing: span.is_none(),
+            span,
+        };
+    }
+
+    let owner = ast::AnyHasName::cast(node.clone());
+    let name = owner.as_ref().and_then(HasName::name);
+    let span = ast_range(source, name).filter(|range| !range.is_empty());
+    let anonymous = matches!(node.kind(), SyntaxKind::CONST | SyntaxKind::VARIANT)
+        && node
+            .children_with_tokens()
+            .any(|part| part.kind() == SyntaxKind::UNDERSCORE);
+    OutlineNameRange {
+        missing: owner.is_some() && span.is_none() && !anonymous,
+        span,
+    }
+}
+
+fn alias_range(source: &SourceText, rename: ast::Rename) -> OutlineNameRange {
+    let span = ast_range(source, rename.name()).filter(|range| !range.is_empty());
+    OutlineNameRange {
+        missing: span.is_none() && rename.underscore_token().is_none(),
+        span,
+    }
+}
+
+fn signature_range(
+    source: &SourceText,
+    node: &SyntaxNode,
+    body: Option<&ByteRange>,
+) -> Option<ByteRange> {
+    let first = node
+        .children_with_tokens()
+        // 文档注释（doc comment）也会成为独立语法节点，随前置属性一起越过。
+        .find(|part| !part.kind().is_trivia() && !ast::AnyAttr::can_cast(part.kind()))?;
+    let start = u32::from(first.text_range().start());
+    let end = body.map(|range| range.start).unwrap_or_else(|| {
+        node.children_with_tokens()
+            .find(|part| part.kind() == SyntaxKind::SEMICOLON)
+            .map_or(node.text_range().end(), |token| token.text_range().start())
+            .into()
+    });
+    let text = source.slice(source.span(start, end)?)?;
+    let end = start + text.trim_end().len() as u32;
+    (start < end).then_some(start..end)
+}
+
+fn ast_range(source: &SourceText, node: Option<impl AstNode>) -> Option<ByteRange> {
+    byte_range(source, node?.syntax().text_range())
+}
+
+fn byte_range(source: &SourceText, range: TextRange) -> Option<ByteRange> {
+    let start = range.start().into();
+    let end = range.end().into();
+    source.span(start, end).map(|_| start..end)
 }
 
 fn direct_children_inner<'a>(
-    _outline: &'a FileOutline,
-    _indices: Range<usize>,
+    outline: &'a FileOutline,
+    mut indices: Range<usize>,
 ) -> impl Iterator<Item = OutlineNode<'a>> + 'a {
-    let pending: fn() -> std::iter::Once<OutlineNode<'a>> = || {
-        todo!(
-            "目标　按源码顺序交出指定区间内的直接下级。
-行为　先访问区间首条记录，再以其排他子树终点定位下一条。到区间终点停止。
-验证　用 roots 和 children 对照有嵌套下级的相邻条目，空区间及末级条目返回空遍历。"
-        )
-    };
-    pending()
+    std::iter::from_fn(move || {
+        let index = indices.start;
+        if index >= indices.end {
+            return None;
+        }
+        // 一条记录到排他终点的区间完整包含它的下级，直接跳到同级下一条。
+        indices.start = outline.records[index].subtree_end;
+        Some(OutlineNode { outline, index })
+    })
 }
 
 fn nodes_inner<'a>(
-    _outline: &'a FileOutline,
-    _indices: Range<usize>,
+    outline: &'a FileOutline,
+    indices: Range<usize>,
 ) -> impl Iterator<Item = OutlineNode<'a>> + 'a {
-    let pending: fn() -> std::iter::Once<OutlineNode<'a>> = || {
-        todo!(
-            "目标　按指定连续记录区间遍历所有条目。
-行为　逐个交出借用 outline 的条目，保留先上级后下级的顺序和空区间语义。
-验证　对照 nodes 的全部顺序及 descendants 的完整子树区间，后者从首个下级开始。"
-        )
-    };
-    pending()
+    indices.map(move |index| OutlineNode { outline, index })
 }
 
 fn attributes_inner<'a>(
-    _source: &'a SourceText,
-    _attributes: &'a [ByteRange],
+    source: &'a SourceText,
+    attributes: &'a [ByteRange],
 ) -> impl Iterator<Item = SourceSpan> + 'a {
-    let pending: fn() -> std::iter::Once<SourceSpan> = || {
-        todo!(
-            "目标　从选定文件或条目的属性区间读取有效源码位置。
-行为　借用当前 source 和属性范围，按顺序交出通过 SourceText::span 校验的位置。
-验证　核对文件内层属性、声明外层属性、原文字节及无属性条目的空遍历。"
-        )
-    };
-    pending()
+    attributes
+        .iter()
+        .filter_map(move |range| span_inner(source, Some(range)))
 }
 
-fn span_inner(_source: &SourceText, _range: Option<&ByteRange>) -> Option<SourceSpan> {
-    todo!(
-        "目标　读取归属本文件的可选源码位置。
-行为　缺少内部范围时返回 None。存在时将端点交给同一份 SourceText 校验。
-验证　用各公开位置入口读取中文和残缺条目，通过 SourceText::slice 对照原文。"
-    )
+fn span_inner(source: &SourceText, range: Option<&ByteRange>) -> Option<SourceSpan> {
+    let range = range?;
+    source.span(range.start, range.end)
 }
 
-fn parent_inner(_outline: &FileOutline, _index: Option<usize>) -> Option<OutlineNode<'_>> {
-    todo!(
-        "目标　将当前大纲内的可选父级位置转为只读条目。
-行为　已存父级索引引用同一大纲中的上级。没有父级索引时表示直接隶属文件，返回 None。
-验证　从顶层和块作用域内分别查询 parent，并对照相应上级的 children。"
-    )
+fn parent_inner(outline: &FileOutline, index: Option<usize>) -> Option<OutlineNode<'_>> {
+    index.map(|index| OutlineNode { outline, index })
 }
 
 fn kind_inner<'a>(
-    _source: &'a SourceText,
-    _syntax_kind: SyntaxKind,
-    OutlineKindFields {
-        module_form: _module_form,
-        use_tree_form: _use_tree_form,
-        trait_alias: _trait_alias,
-        path: _path,
-        alias: _alias,
-        for_span: _for_span,
-        trait_span: _trait_span,
-        self_type_span: _self_type_span,
-    }: &OutlineKindFields,
+    source: &'a SourceText,
+    syntax_kind: SyntaxKind,
+    fields: &OutlineKindFields,
 ) -> OutlineNodeKind<'a> {
-    todo!(
-        "目标　将已保存的语法种类和适用字段映射为 OutlineNodeKind。
-行为　保留模块及导入形式，在 Impl 等带范围的变体中用同一份 source 校验位置和借用别名。
-边界　可选字段缺失时继续提供已知变体和其余有效字段。
-验证　从 kind 核对内联、外置和残缺模块，带残缺目标的 impl，组导入、通配及下划线别名。"
-    )
+    match syntax_kind {
+        SyntaxKind::MODULE => OutlineNodeKind::Module(match fields.module_form {
+            Some(ModuleForm::Inline) => ModuleForm::Inline,
+            Some(ModuleForm::OutOfLine) => ModuleForm::OutOfLine,
+            Some(ModuleForm::Incomplete) | None => ModuleForm::Incomplete,
+        }),
+        SyntaxKind::FN => OutlineNodeKind::Function,
+        SyntaxKind::STRUCT => OutlineNodeKind::Struct,
+        SyntaxKind::ENUM => OutlineNodeKind::Enum,
+        SyntaxKind::UNION => OutlineNodeKind::Union,
+        SyntaxKind::VARIANT => OutlineNodeKind::Variant,
+        SyntaxKind::RECORD_FIELD | SyntaxKind::TUPLE_FIELD => OutlineNodeKind::Field,
+        SyntaxKind::TRAIT if fields.trait_alias => OutlineNodeKind::TraitAlias,
+        SyntaxKind::TRAIT => OutlineNodeKind::Trait,
+        SyntaxKind::IMPL => OutlineNodeKind::Impl {
+            for_span: span_inner(source, fields.for_span.as_ref()),
+            trait_span: span_inner(source, fields.trait_span.as_ref()),
+            self_type_span: span_inner(source, fields.self_type_span.as_ref()),
+        },
+        SyntaxKind::TYPE_ALIAS => OutlineNodeKind::TypeAlias,
+        SyntaxKind::CONST => OutlineNodeKind::Const,
+        SyntaxKind::STATIC => OutlineNodeKind::Static,
+        SyntaxKind::USE => OutlineNodeKind::Use,
+        SyntaxKind::USE_TREE => OutlineNodeKind::UseTree {
+            form: match fields.use_tree_form {
+                Some(UseTreeForm::Path) => UseTreeForm::Path,
+                Some(UseTreeForm::Group) => UseTreeForm::Group,
+                Some(UseTreeForm::Glob) => UseTreeForm::Glob,
+                Some(UseTreeForm::Incomplete) | None => UseTreeForm::Incomplete,
+            },
+            path_span: span_inner(source, fields.path.as_ref()),
+            alias: fields.alias.as_ref().map(|alias| name_inner(source, alias)),
+        },
+        SyntaxKind::EXTERN_CRATE => OutlineNodeKind::ExternCrate {
+            crate_name_span: span_inner(source, fields.path.as_ref()),
+            alias: fields.alias.as_ref().map(|alias| name_inner(source, alias)),
+        },
+        SyntaxKind::EXTERN_BLOCK => OutlineNodeKind::ExternBlock,
+        SyntaxKind::MACRO_RULES | SyntaxKind::MACRO_DEF => OutlineNodeKind::MacroDefinition,
+        SyntaxKind::MACRO_CALL => OutlineNodeKind::MacroCall {
+            path_span: span_inner(source, fields.path.as_ref()),
+        },
+        SyntaxKind::BLOCK_EXPR => OutlineNodeKind::Block,
+        _ => unreachable!("大纲条目只保存提取时识别的语法种类（syntax kind）"),
+    }
 }
 
-fn name_inner<'a>(
-    _source: &'a SourceText,
-    OutlineNameRange {
-        span: _span,
-        missing: _missing,
-    }: &OutlineNameRange,
-) -> OutlineName<'a> {
-    todo!(
-        "目标　从当前原文及名称记录提供能确定的名称状态。
-行为　范围有效时返回原始拼写和位置。没有范围时按已保存的缺失标记报告无名称或缺名。
-验证　保留 r# 标识符原字节，分别核对没有名称的 const _ 和缺名模块。"
-    )
+fn name_inner<'a>(source: &'a SourceText, name: &OutlineNameRange) -> OutlineName<'a> {
+    if let Some(span) = span_inner(source, name.span.as_ref()) {
+        if let Some(text) = source.slice(span) {
+            return OutlineName::Named { text, span };
+        }
+    }
+    if name.missing {
+        OutlineName::Missing
+    } else {
+        OutlineName::Unnamed
+    }
 }
 
 fn link_span_inner(
-    _outline: (ParseKey, &SourceText),
-    _target: (ParseKey, &SourceText),
-    _span: Option<&ByteRange>,
+    (expected, source): (ParseKey, &SourceText),
+    (actual, target): (ParseKey, &SourceText),
+    span: Option<&ByteRange>,
 ) -> Result<SourceSpan, OutlineLinkError> {
-    todo!(
-        "目标　为 OutlineNode::syntax 交出可用于定位的同版非空位置。
-行为　解析键（parse key）不同时先返回 ParseKeyMismatch。键相同时比较源码文本（source text）的对象身份，身份不同时返回 SourceMismatch。范围缺失、无效或为空时返回 NodeUnavailable。
-边界　同源且范围有效时返回位置，精确节点由 ParsedFile::node_at 复核。
-验证　核对旧版、不同 Rust 版本（edition）、同键不同源码对象及确切位置缺失的优先顺序。"
-    )
+    if expected != actual {
+        return Err(OutlineLinkError::ParseKeyMismatch { expected, actual });
+    }
+    if !std::ptr::eq(source, target) {
+        return Err(OutlineLinkError::SourceMismatch);
+    }
+    span_inner(source, span.filter(|range| !range.is_empty()))
+        .ok_or(OutlineLinkError::NodeUnavailable)
 }
 
 fn format_link_error_inner(
-    _error: &OutlineLinkError,
-    _formatter: &mut fmt::Formatter<'_>,
+    error: &OutlineLinkError,
+    formatter: &mut fmt::Formatter<'_>,
 ) -> fmt::Result {
-    todo!(
-        "目标　使 OutlineLinkError 对调用方提供可读原因。
-行为　按变体区分键不同、原文对象不同及节点不可定位。键不同时报告期望键和实际键。
-验证　为每个变体生成显示文本，核对具体原因和键值。"
-    )
+    match error {
+        OutlineLinkError::ParseKeyMismatch { expected, actual } => write!(
+            formatter,
+            "解析键（parse key）不同，期望 {expected:?}，实际 {actual:?}"
+        ),
+        OutlineLinkError::SourceMismatch => {
+            formatter.write_str("大纲与解析结果引用不同的源码文本（source text）")
+        }
+        OutlineLinkError::NodeUnavailable => {
+            formatter.write_str("无法定位对应的语法节点（syntax node）")
+        }
+    }
 }
