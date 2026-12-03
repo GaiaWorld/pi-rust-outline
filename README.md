@@ -1,8 +1,8 @@
 # pi-rust-outline
 
-本库的目标是生成和比较 Rust 源码的具体语法树（CST）和模块大纲（module outline）。当前版本提供整文件和分块接收、UTF-8 编码（encoding）校验、源码位置（source span）读取、单文件解析（single-file parsing）和单文件大纲（file outline）。
+本库的目标是生成和比较 Rust 源码的具体语法树（CST）和模块大纲（module outline）。当前版本提供文件清单（inventory）、整文件和分块接收、UTF-8 编码（encoding）校验、源码位置（source span）读取、单文件解析（single-file parsing）和单文件大纲（file outline）。
 
-目标平台为 Linux、Windows 和 `wasm32-unknown-unknown`。本库使用 Rust 2021。源码输入和单文件解析（single-file parsing）已使用默认工具链（toolchain）的 `rustc 1.99.0-nightly (eff8269f7)`，在 Linux、Windows 原生环境和浏览器专用工作线程（Dedicated Web Worker）通过运行测试。最低支持 Rust 版本（MSRV）随发布验证（release verification）确定。
+目标平台为 Linux、Windows、Android 和 `wasm32-unknown-unknown`。本库使用 Rust 2021。源码输入和单文件解析（single-file parsing）已使用默认工具链（toolchain）的 `rustc 1.99.0-nightly (eff8269f7)`，在 Linux、Windows 原生环境和浏览器专用工作线程（Dedicated Web Worker）通过运行测试。最低支持 Rust 版本（MSRV）随发布验证（release verification）确定。
 
 ## 使用前须了解的术语
 
@@ -12,7 +12,7 @@
 
 ## Cargo 功能开关（feature）
 
-默认构建提供源码输入。启用 `syntax` 功能开关（feature）可使用单文件解析（single-file parsing）及单文件大纲（file outline），依赖固定版 `ra_ap_syntax 0.0.369`。解析器（parser）要求 Rust 1.98 或更高版本。
+默认构建提供文件清单（inventory）和源码输入。启用 `syntax` 功能开关（feature）可使用单文件解析（single-file parsing）及单文件大纲（file outline），依赖固定版 `ra_ap_syntax 0.0.369`。解析器（parser）要求 Rust 1.98 或更高版本。
 
 启用 `syntax` 时，在最终应用的 `Cargo.toml` 中使用以下配置。
 
@@ -24,7 +24,7 @@ tracing = { version = "0.1", default-features = false, features = ["max_level_of
 
 这些追踪（tracing）设置使解析器（parser）在调试构建（debug build）和发布构建（release build）中都跳过追踪登记。同一依赖图（dependency graph）中使用同版 `tracing` 的其他代码也受过滤设置影响。请确保该版 `tracing` 未启用 `log` 或 `log-always` 日志桥接（log bridge）。用 `cargo tree -e features -i tracing` 查询实际启用的功能开关（feature）。
 
-在最终应用的 `.cargo/config.toml` 中为目标加入同步释放（synchronous drop）参数。下面以浏览器目标为例。Linux、Windows 分别使用实际构建的目标三元组（target triple），并把参数合入目标已有的编译参数（rustflags）。
+在最终应用的 `.cargo/config.toml` 中为目标加入同步释放（synchronous drop）参数。下面以浏览器目标为例。原生平台按实际构建的目标三元组（target triple）配置，并把参数合入目标已有的编译参数（rustflags）。
 
 ```toml
 [target.wasm32-unknown-unknown]
@@ -34,6 +34,38 @@ rustflags = ["--cfg", "no_salsa_async_drops"]
 参数须同时到达本库和解析器（parser）依赖。在缺少该参数时，本库的解析模块（module）会报告编译错误。
 
 生成启用 `syntax` 的文档时，也将 `--cfg no_salsa_async_drops` 合入 `RUSTDOCFLAGS`。
+
+## 登记和查询文件清单（inventory）
+
+用根标识（root ID）和以 `/` 分段的 UTF-8 相对路径构造 `VirtualPath`。空路径表示该根。路径保留原始拼写，原生路径由调用方映射。用 `InventoryEntry` 登记文件和空目录，构造时会自动补足祖先目录。文件的显式 Rust 标记优先，使用 `None` 时按文件名末段的小写 `.rs` 后缀判定。
+
+`FileInventory::new` 可接收已列齐的目录范围。 `lookup` 返回已列出（listed）、确认缺失（missing）、未知（unknown）或未登记的根（outside roots）。 `entries` 按根标识和路径遍历（traversal），`path_of` 按文件标识反查。可按同一文件标识另行提交对应的源码内容。
+
+```rust
+use pi_rust_outline::inventory::{FileInventory, InventoryEntry, InventoryLookup, VirtualPath};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let source_dir = VirtualPath::new(0, "src")?;
+    let lib = VirtualPath::new(0, "src/lib.rs")?;
+    let inventory = FileInventory::new(
+        [InventoryEntry::File {
+            path: lib.clone(),
+            file_id: 1,
+            rust: None,
+        }],
+        [source_dir],
+    )?;
+
+    assert_eq!(inventory.path_of(1), Some(&lib));
+    assert!(matches!(
+        inventory.lookup(&lib),
+        InventoryLookup::Listed(entry) if entry.is_rust_source()
+    ));
+    let missing = VirtualPath::new(0, "src/cache.rs")?;
+    assert_eq!(inventory.lookup(&missing), InventoryLookup::Missing);
+    Ok(())
+}
+```
 
 ## 接收源码
 
