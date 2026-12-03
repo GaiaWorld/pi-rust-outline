@@ -71,6 +71,7 @@ impl SourceSession {
             (entry, _) => entry,
         };
 
+        // 声明长度（declared length）通过校验后，新接收才可替换同文件此前的接收。
         let input = FileInput::begin(version, expected_bytes, byte_limit)
             .map_err(SourceSessionError::Input)?;
         store_unpublished(
@@ -146,6 +147,7 @@ impl SourceSession {
         version: FileVersion,
         reason: String,
     ) -> Result<(), SourceSessionError> {
+        // 活动接收可由同版不可用状态结束。同版同原因重放（replay）直接复用现状。
         let entry = match self.checked_entry(version)? {
             (Entry::Occupied(entry), true) => match &entry.get().unpublished {
                 Some(UnpublishedContent::Receiving { .. }) => Entry::Occupied(entry),
@@ -177,7 +179,7 @@ impl SourceSession {
         }
     }
 
-    // 先检查清单（inventory）和修订号（revision）。条目入口保留查找位置，接纳前无状态写入。
+    // 先检查文件清单（inventory）和修订号（revision）。条目入口保留查找位置，接纳前无状态写入。
     // true 表示请求的文件版本（file version）与该文件最新接纳的版本相同。
     fn checked_entry(
         &mut self,
@@ -221,6 +223,7 @@ impl FileState {
 }
 
 fn store_unpublished(entry: Entry<'_, u64, FileState>, unpublished: UnpublishedContent) {
+    // 最近成功的源码文本（source text）仍由同一记录共享持有。
     match entry {
         Entry::Occupied(mut entry) => entry.get_mut().unpublished = Some(unpublished),
         Entry::Vacant(entry) => {
@@ -240,6 +243,7 @@ fn publish_result(
     match result {
         Ok(source) => {
             let source = Arc::new(source);
+            // 已验证文本及清除后的未发布状态一同成为当前的文件状态（file state）。
             let state = FileState {
                 published: Some(Arc::clone(&source)),
                 unpublished: None,

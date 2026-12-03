@@ -12,7 +12,7 @@
 
 ## Cargo 功能开关（feature）
 
-默认构建提供文件清单（inventory）、源码输入和成组输入（batch input）的文件内容提交。启用 `syntax` 功能开关（feature）可使用单文件解析（single-file parsing）及单文件大纲（file outline），依赖固定版 `ra_ap_syntax 0.0.369`。解析器（parser）要求 Rust 1.98 或更高版本。
+默认构建提供文件清单（inventory）、源码输入和文件内容提交（file content submission）。启用 `syntax` 功能开关（feature）可使用单文件解析（single-file parsing）及单文件大纲（file outline），依赖固定版 `ra_ap_syntax 0.0.369`。解析器（parser）要求 Rust 1.98 或更高版本。
 
 启用 `syntax` 时，在最终应用的 `Cargo.toml` 中使用以下配置。
 
@@ -119,11 +119,11 @@ fn main() -> Result<(), SourceInputError> {
 }
 ```
 
-## 成组输入（batch input）和逐文件发布
+## 成组输入（batch input）的文件内容提交（file content submission）
 
-`submission::SourceSession::new` 接受 `Arc<FileInventory>` 与每个文件版本（file version）的字节上限（byte limit）。`submit` 提交完整字节。分块使用 `begin`、`push_chunk` 和 `finish`。同一版本的新增块按偏移连续提交，库根（crate root）、子模块（submodule）和不同工作区（workspace）成员的文件可交错接收。文件收齐并通过 UTF-8 校验后立即取得共享的 `Arc<SourceText>`。
+`submission::SourceSession::new` 使用文件清单（inventory）与每个文件版本（file version）的字节上限（byte limit）建立输入会话（input session）。用 `inventory` 借用同一份文件清单（inventory）。`submit` 提交完整字节。分块时用 `begin` 开始，`push_chunk` 提交包括末块在内的字节，`finish` 确认文件尾（EOF）。同一版本的新增块按偏移连续提交，库根（crate root）、子模块（submodule）和不同工作区（workspace）成员的文件可交错接收。`submit` 和 `finish` 在校验通过时发布并返回共享的源码文本（source text）`Arc<SourceText>`。
 
-新修订号（revision）按各文件独立递增。`content` 按文件标识（file ID）借用最新状态及最近成功文本。尚未收齐时可继续补块，无效 UTF-8（invalid UTF-8）提供原始字节偏移。宿主（host）可调用 `mark_unavailable` 结束当前接收并保存原因。处理新版或失败时仍可读取最近成功的文本。用 `Arc::clone` 可以在调用结束或释放会话（session）后继续持有原文。
+新修订号（revision）按各文件独立递增。`content` 按文件标识（file ID）取得文件内容（file content），可查看最新的文件内容状态（file content status）和最近成功的源码文本（source text）。未登记或非 Rust 的文件返回 `None`。尚未收齐时可在同版补块，无效 UTF-8（invalid UTF-8）提供原始字节偏移。宿主（host）可对首版、新版或同版活动接收调用 `mark_unavailable` 保存不可用原因。编码失败或标记不可用后，重新提交须使用更高修订号（revision）。用 `Arc::clone` 可以在释放输入会话（input session）后继续持有已发布的原文。
 
 ```rust
 use std::sync::Arc;
@@ -152,10 +152,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let mut session = SourceSession::new(Arc::new(inventory), 1024);
 
+    // 库根已开始接收时，另一个文件可提交完整内容并先发布。
     session.begin(lib, Some(10))?;
     let offset = session.push_chunk(lib, 0, b"mod ")?;
     let codec_source = session.submit(codec, b"pub fn encode() {}".to_vec())?;
     assert_eq!(codec_source.text(), "pub fn encode() {}");
+    // 提交库根的末块后，以 finish 确认文件尾（EOF）。
     assert_eq!(session.push_chunk(lib, offset, b"codec;")?, 10);
     let lib_source = session.finish(lib)?;
 
@@ -168,7 +170,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 读取单文件语法树和诊断
 
-使用 `syntax::ParsedFile::parse` 解析已完成且通过 UTF-8 检查的源码文本（source text）。将源码交给 `Arc::new`，让同一份文本可供不同 Rust 版本（edition）的解析结果（parse result）共享。传入具体 Rust 版本（edition），然后用 `key()` 读取组合后的解析键（parse key）。
+使用 `syntax::ParsedFile::parse` 解析已完成且通过 UTF-8 检查的源码文本（source text）。直接构造的 `SourceText` 用 `Arc::new` 共享。`SourceSession::submit` 和 `finish` 已返回 `Arc<SourceText>`，可直接传入解析入口，需要继续持有时用 `Arc::clone` 共享。传入具体 Rust 版本（edition），然后用 `key()` 读取组合后的解析键（parse key）。
 
 用 `root()` 读具体语法树（CST）的文件根，`children()` 按源码顺序遍历直接子元素，`is_token()` 区分词元（token）与节点（node）。通过 `span()` 和 `source().slice(span)` 读原文。语法诊断（syntax diagnostic）由 `diagnostics()` 随树一起提供，位置是原始 UTF-8 的字节范围。无可用位置的诊断仍有消息。
 

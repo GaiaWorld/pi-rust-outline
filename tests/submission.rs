@@ -4,7 +4,7 @@ use std::error::Error;
 use std::sync::Arc;
 
 use pi_rust_outline::inventory::{FileInventory, InventoryEntry, VirtualPath};
-use pi_rust_outline::source::{FileVersion, SourceInputError};
+use pi_rust_outline::source::{FileVersion, SourceInputError, SourceText};
 use pi_rust_outline::submission::{
     FileContent, FileContentStatus, SourceSession, SourceSessionError,
 };
@@ -12,13 +12,15 @@ use pi_rust_outline::submission::{
 const FIRST_FILE: u64 = 0;
 const SECOND_FILE: u64 = 1;
 const NON_RUST_FILE: u64 = 2;
+const MARKED_RUST_FILE: u64 = 3;
 
-/// 在两个虚拟根（virtual root）分别登记同名路径，第二处由宿主显式归为 Rust 源码。
+/// 在两个虚拟根（virtual root）登记同名路径，另建显式覆盖后缀判定的文件条目。
 fn inventory() -> Arc<FileInventory> {
     let entries = [
         (0, "src/lib.rs", FIRST_FILE, None),
-        (1, "src/lib.rs", SECOND_FILE, Some(true)),
+        (1, "src/lib.rs", SECOND_FILE, None),
         (1, "src/excluded.rs", NON_RUST_FILE, Some(false)),
+        (1, "src/template", MARKED_RUST_FILE, Some(true)),
     ];
     Arc::new(
         FileInventory::new(
@@ -36,6 +38,30 @@ fn inventory() -> Arc<FileInventory> {
 /// 调用方分别提供文件标识（file ID）和修订号（revision）。
 fn version(file_id: u64, revision: u64) -> FileVersion {
     FileVersion { file_id, revision }
+}
+
+/// 通过 `content` 核对当前文件版本（file version）以及共享的是发布时的同一份文本。
+fn assert_published(session: &SourceSession, version: FileVersion, source: &Arc<SourceText>) {
+    let content = session.content(version.file_id).unwrap();
+    assert_eq!(content.latest, FileContentStatus::Published { version });
+    assert_eq!(source.version(), version);
+    assert!(Arc::ptr_eq(content.published.unwrap(), source));
+}
+
+/// 无效 UTF-8（invalid UTF-8）或不可用的终态都拒绝同版内容操作。
+fn assert_terminal_rejects_content(session: &mut SourceSession, version: FileVersion) {
+    let conflict = SourceSessionError::VersionConflict { version };
+    let not_receiving = SourceSessionError::NotReceiving { version };
+    assert_eq!(session.begin(version, None).err().as_ref(), Some(&conflict));
+    assert_eq!(
+        session.submit(version, b"a".to_vec()).err().as_ref(),
+        Some(&conflict)
+    );
+    assert_eq!(
+        session.push_chunk(version, 0, b"a").err().as_ref(),
+        Some(&not_receiving)
+    );
+    assert_eq!(session.finish(version).err().as_ref(), Some(&not_receiving));
 }
 
 // @trace 1
@@ -68,11 +94,35 @@ fn test_content_and_write_operations_check_inventory() {
             assert_eq!(error.as_ref(), Some(&expected));
         }
     }
-    for file_id in [FIRST_FILE, SECOND_FILE] {
+    for file_id in [FIRST_FILE, SECOND_FILE, MARKED_RUST_FILE] {
         let content = session.content(file_id).unwrap();
         assert_eq!(content.latest, FileContentStatus::Declared);
         assert!(content.published.is_none());
     }
+
+    let first_marked = version(MARKED_RUST_FILE, 0);
+    let next_marked = version(MARKED_RUST_FILE, 1);
+    let unavailable_marked = version(MARKED_RUST_FILE, 2);
+    assert_eq!(session.begin(first_marked, Some(1)), Ok(()));
+    assert_eq!(session.push_chunk(first_marked, 0, b"a"), Ok(1));
+    assert_eq!(session.finish(first_marked).unwrap().text(), "a");
+    assert_eq!(
+        session.submit(next_marked, b"b".to_vec()).unwrap().text(),
+        "b"
+    );
+    assert_eq!(
+        session.mark_unavailable(unavailable_marked, "读取失败".to_owned()),
+        Ok(()),
+    );
+    let content = session.content(MARKED_RUST_FILE).unwrap();
+    assert_eq!(
+        content.latest,
+        FileContentStatus::Unavailable {
+            version: unavailable_marked,
+            reason: "读取失败"
+        },
+    );
+    assert_eq!(content.published.unwrap().version(), next_marked);
 }
 
 // @trace 2
@@ -109,17 +159,14 @@ fn test_interleaved_inputs_publish_when_each_file_is_complete() {
     let expected = complete.submit(first, bytes.to_vec()).unwrap();
     assert_eq!(actual.version(), expected.version());
     assert_eq!(actual.text().as_bytes(), bytes);
+    assert_eq!(expected.text().as_bytes(), bytes);
     let span = actual
         .span(start as u32, (start + '中'.len_utf8()) as u32)
         .unwrap();
     assert_eq!(expected.slice(span), Some("中"));
     assert_eq!(actual.slice(span), expected.slice(span));
-    let content = chunked.content(FIRST_FILE).unwrap();
-    assert_eq!(
-        content.latest,
-        FileContentStatus::Published { version: first }
-    );
-    assert!(Arc::ptr_eq(content.published.unwrap(), &actual));
+    assert_published(&chunked, first, &actual);
+    assert_published(&complete, first, &expected);
 }
 
 // @trace 3
@@ -190,26 +237,58 @@ fn test_byte_limit_rejection_does_not_advance_revision() {
     let current = version(FIRST_FILE, 1);
     let next = version(FIRST_FILE, 9);
     let limit_error = SourceSessionError::Input(SourceInputError::ByteLimitExceeded { limit: 2 });
+    let previous = session
+        .submit(version(FIRST_FILE, 0), b"x".to_vec())
+        .unwrap();
 
     assert_eq!(session.begin(current, None), Ok(()));
     assert_eq!(session.push_chunk(current, 0, b"a"), Ok(1));
-    assert_eq!(session.begin(next, Some(3)), Err(limit_error));
     assert_eq!(
-        session.submit(next, b"abc".to_vec()).err(),
-        Some(SourceSessionError::Input(
-            SourceInputError::ByteLimitExceeded { limit: 2 }
-        )),
+        session.begin(next, Some(3)).err().as_ref(),
+        Some(&limit_error)
     );
     assert_eq!(
-        session.push_chunk(current, 1, b"bc"),
-        Err(SourceSessionError::Input(
-            SourceInputError::ByteLimitExceeded { limit: 2 }
-        )),
+        session.submit(next, vec![0xff; 3]).err().as_ref(),
+        Some(&limit_error)
     );
+    assert_eq!(
+        session.push_chunk(current, 1, b"bc").err().as_ref(),
+        Some(&limit_error),
+    );
+    assert_eq!(
+        session.push_chunk(next, 0, b"b"),
+        Err(SourceSessionError::NotReceiving { version: next }),
+    );
+    assert_eq!(
+        session.finish(next).err(),
+        Some(SourceSessionError::NotReceiving { version: next })
+    );
+    let content = session.content(FIRST_FILE).unwrap();
+    assert_eq!(
+        content.latest,
+        FileContentStatus::Receiving {
+            version: current,
+            expected_bytes: None,
+            received_bytes: 1
+        },
+    );
+    assert!(Arc::ptr_eq(content.published.unwrap(), &previous));
     assert_eq!(session.push_chunk(current, 0, b"a"), Ok(1));
     assert_eq!(session.finish(current).unwrap().text(), "a");
 
     let mut empty = SourceSession::new(inventory, 0);
+    let zero_limit = SourceSessionError::Input(SourceInputError::ByteLimitExceeded { limit: 0 });
+    assert_eq!(
+        empty.begin(current, Some(1)).err().as_ref(),
+        Some(&zero_limit)
+    );
+    assert_eq!(
+        empty.submit(current, b"a".to_vec()).err().as_ref(),
+        Some(&zero_limit)
+    );
+    let content = empty.content(FIRST_FILE).unwrap();
+    assert_eq!(content.latest, FileContentStatus::Declared);
+    assert!(content.published.is_none());
     assert!(empty.submit(current, Vec::new()).unwrap().text().is_empty());
     assert_eq!(empty.begin(next, Some(0)), Ok(()));
     assert!(empty.finish(next).unwrap().text().is_empty());
@@ -251,7 +330,9 @@ fn test_newer_revision_supersedes_reception_and_rejects_late_requests() {
     );
     assert!(Arc::ptr_eq(content.published.unwrap(), &original));
     assert_eq!(session.push_chunk(latest, 0, b"new"), Ok(3));
-    assert_eq!(session.finish(latest).unwrap().text(), "new");
+    let new_source = session.finish(latest).unwrap();
+    assert_eq!(new_source.text(), "new");
+    assert_published(&session, latest, &new_source);
     drop(session);
     assert_eq!(original.text(), "original");
 }
@@ -310,14 +391,7 @@ fn test_published_text_is_shared_only_for_valid_replays() {
             version: file_version
         }),
     );
-    let content = session.content(FIRST_FILE).unwrap();
-    assert_eq!(
-        content.latest,
-        FileContentStatus::Published {
-            version: file_version
-        }
-    );
-    assert!(Arc::ptr_eq(content.published.unwrap(), &published));
+    assert_published(&session, file_version, &published);
 }
 
 // @trace 7
@@ -346,6 +420,11 @@ fn test_invalid_utf8_ends_the_attempt_and_preserves_last_publication() {
                     error_len,
                 })),
             );
+            assert_terminal_rejects_content(&mut session, invalid);
+            assert_eq!(
+                session.mark_unavailable(invalid, "读取失败".to_owned()),
+                Err(SourceSessionError::VersionConflict { version: invalid }),
+            );
             let content = session.content(FIRST_FILE).unwrap();
             assert_eq!(
                 content.latest,
@@ -356,21 +435,10 @@ fn test_invalid_utf8_ends_the_attempt_and_preserves_last_publication() {
                 },
             );
             assert!(Arc::ptr_eq(content.published.unwrap(), &old));
-            assert_eq!(
-                session.finish(invalid).err(),
-                Some(SourceSessionError::NotReceiving { version: invalid }),
-            );
-            assert_eq!(
-                session.submit(invalid, b"next".to_vec()).err(),
-                Some(SourceSessionError::VersionConflict { version: invalid }),
-            );
-            assert_eq!(
-                session
-                    .submit(version(FIRST_FILE, 9), b"next".to_vec())
-                    .unwrap()
-                    .text(),
-                "next"
-            );
+            let next = version(FIRST_FILE, 9);
+            let recovered = session.submit(next, b"next".to_vec()).unwrap();
+            assert_eq!(recovered.text(), "next");
+            assert_published(&session, next, &recovered);
         }
     }
 }
@@ -414,10 +482,7 @@ fn test_unavailable_replays_and_cancels_only_the_current_attempt() {
         session.mark_unavailable(receiving, "另一原因".to_owned()),
         Err(SourceSessionError::VersionConflict { version: receiving }),
     );
-    assert_eq!(
-        session.push_chunk(receiving, 3, b"t"),
-        Err(SourceSessionError::NotReceiving { version: receiving }),
-    );
+    assert_terminal_rejects_content(&mut session, receiving);
     let content = session.content(FIRST_FILE).unwrap();
     assert_eq!(
         content.latest,
@@ -430,7 +495,7 @@ fn test_unavailable_replays_and_cancels_only_the_current_attempt() {
 }
 
 // @trace 9
-/// 错误显示提供会话身份和下层错误细节，公开类型满足线程安全（thread safety）约束。
+/// 错误显示提供文件标识（file ID）、修订号（revision）及下层错误，公开类型满足 `Send + Sync`。
 #[test]
 fn test_error_display_reports_versions_and_keeps_input_cause() {
     fn assert_send_sync<T: Send + Sync>() {}
@@ -443,17 +508,20 @@ fn test_error_display_reports_versions_and_keeps_input_cause() {
     let latest = version(17, 41);
     let stale = SourceSessionError::StaleVersion { requested, latest };
     let message = stale.to_string();
-    for value in [17, 23, 41] {
-        assert!(message.contains(&value.to_string()));
-    }
+    assert!(message.contains("文件标识 17 的修订号 23"));
+    assert!(message.contains("最新接纳的修订号 41"));
     assert!(stale.source().is_none());
     for error in [
         SourceSessionError::UnknownFile { file_id: 17 },
         SourceSessionError::NonRustFile { file_id: 17 },
+    ] {
+        assert!(error.to_string().contains("文件标识 17"));
+    }
+    for error in [
         SourceSessionError::NotReceiving { version: requested },
         SourceSessionError::VersionConflict { version: requested },
     ] {
-        assert!(error.to_string().contains("17"));
+        assert!(error.to_string().contains("文件标识 17 的修订号 23"));
     }
     let input = SourceSessionError::Input(SourceInputError::UnexpectedOffset {
         expected_offset: 23,
