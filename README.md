@@ -119,6 +119,12 @@ fn main() -> Result<(), SourceInputError> {
 }
 ```
 
+## 成组输入（batch input）的接口预览
+
+`submission::SourceSession` 绑定一份文件清单（inventory），用文件标识（file ID）分别接收并发布源码。整文件和分块使用相同的文件版本（file version）及字节上限（byte limit）。查询返回最新提交状态和最近成功发布的源码文本（source text）。
+
+本节对应可编译的接口（API）预览。当前可调用 `new` 创建会话（session），并调用 `inventory` 借用清单。`content`、`begin`、`push_chunk`、`finish`、`submit`、`mark_unavailable` 以及 `SourceSessionError` 的显示格式均为未实现占位（unimplemented stub），调用时会触发恐慌（panic）。实际接收源码可使用前述 `source` 模块（module）。
+
 ## 读取单文件语法树和诊断
 
 使用 `syntax::ParsedFile::parse` 解析已完成且通过 UTF-8 检查的源码文本（source text）。将源码交给 `Arc::new`，让同一份文本可供不同 Rust 版本（edition）的解析结果（parse result）共享。传入具体 Rust 版本（edition），然后用 `key()` 读取组合后的解析键（parse key）。

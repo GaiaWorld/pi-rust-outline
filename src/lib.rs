@@ -5,5 +5,6 @@ pub mod inventory;
 #[cfg(feature = "syntax")]
 pub mod outline;
 pub mod source;
+pub mod submission;
 #[cfg(feature = "syntax")]
 pub mod syntax;
