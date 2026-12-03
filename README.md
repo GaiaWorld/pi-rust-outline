@@ -12,7 +12,7 @@
 
 ## Cargo 功能开关（feature）
 
-默认构建提供源码输入。启用 `syntax` 功能开关（feature）可编入单文件解析（single-file parsing）接口（API），使用固定版 `ra_ap_syntax 0.0.369`。解析器（parser）要求 Rust 1.98 或更高版本。当前开发版本的解析声明可用于编译核对，执行解析会触发未实现占位（stub）。
+默认构建提供源码输入。启用 `syntax` 功能开关（feature）可解析单文件（single-file parsing），使用固定版 `ra_ap_syntax 0.0.369`。解析器（parser）要求 Rust 1.98 或更高版本。
 
 启用 `syntax` 时，在最终应用的 `Cargo.toml` 中使用以下配置。
 
@@ -85,9 +85,9 @@ fn main() -> Result<(), SourceInputError> {
 
 用 `root()` 读具体语法树（CST）的文件根，`children()` 按源码顺序遍历直接子元素，`is_token()` 区分词元（token）与节点（node）。通过 `span()` 和 `source().slice(span)` 读原文。语法诊断（syntax diagnostic）由 `diagnostics()` 随树一起提供，位置是原始 UTF-8 的字节范围。无可用位置的诊断仍有消息。
 
-下面给出启用 `syntax` 时的调用方式。当前解析声明处于编译核对阶段。
+以下示例从同一份解析结果（parse result）读取具体语法树（CST）和可恢复语法错误的诊断（syntax diagnostic）。
 
-```rust,no_run
+```rust
 # #[cfg(feature = "syntax")]
 use std::sync::Arc;
 # #[cfg(feature = "syntax")]
