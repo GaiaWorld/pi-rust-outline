@@ -1,6 +1,6 @@
 # pi-rust-outline
 
-本库的目标是生成和比较 Rust 源码的具体语法树（CST）和模块大纲（module outline）。当前版本提供文件清单（inventory）、整文件和分块接收、UTF-8 编码（encoding）校验、源码位置（source span）读取、单文件解析（single-file parsing）和单文件大纲（file outline）。
+本库的目标是生成和比较 Rust 源码的具体语法树（CST）和模块大纲（module outline）。当前版本提供文件清单（inventory）、整文件和分块接收、逐文件发布、UTF-8 编码（encoding）校验、源码位置（source span）读取、单文件解析（single-file parsing）和单文件大纲（file outline）。
 
 目标平台为 Linux、Windows、Android 和 `wasm32-unknown-unknown`。本库使用 Rust 2021。源码输入和单文件解析（single-file parsing）已使用默认工具链（toolchain）的 `rustc 1.99.0-nightly (eff8269f7)`，在 Linux、Windows 原生环境和浏览器专用工作线程（Dedicated Web Worker）通过运行测试。最低支持 Rust 版本（MSRV）随发布验证（release verification）确定。
 
@@ -12,7 +12,7 @@
 
 ## Cargo 功能开关（feature）
 
-默认构建提供文件清单（inventory）和源码输入。启用 `syntax` 功能开关（feature）可使用单文件解析（single-file parsing）及单文件大纲（file outline），依赖固定版 `ra_ap_syntax 0.0.369`。解析器（parser）要求 Rust 1.98 或更高版本。
+默认构建提供文件清单（inventory）、源码输入和成组输入（batch input）的文件内容提交。启用 `syntax` 功能开关（feature）可使用单文件解析（single-file parsing）及单文件大纲（file outline），依赖固定版 `ra_ap_syntax 0.0.369`。解析器（parser）要求 Rust 1.98 或更高版本。
 
 启用 `syntax` 时，在最终应用的 `Cargo.toml` 中使用以下配置。
 
@@ -119,11 +119,52 @@ fn main() -> Result<(), SourceInputError> {
 }
 ```
 
-## 成组输入（batch input）的接口预览
+## 成组输入（batch input）和逐文件发布
 
-`submission::SourceSession` 绑定一份文件清单（inventory），用文件标识（file ID）分别接收并发布源码。整文件和分块使用相同的文件版本（file version）及字节上限（byte limit）。查询返回最新提交状态和最近成功发布的源码文本（source text）。
+`submission::SourceSession::new` 接受 `Arc<FileInventory>` 与每个文件版本（file version）的字节上限（byte limit）。`submit` 提交完整字节。分块使用 `begin`、`push_chunk` 和 `finish`。同一版本的新增块按偏移连续提交，库根（crate root）、子模块（submodule）和不同工作区（workspace）成员的文件可交错接收。文件收齐并通过 UTF-8 校验后立即取得共享的 `Arc<SourceText>`。
 
-本节对应可编译的接口（API）预览。当前可调用 `new` 创建会话（session），并调用 `inventory` 借用清单。`content`、`begin`、`push_chunk`、`finish`、`submit`、`mark_unavailable` 以及 `SourceSessionError` 的显示格式均为未实现占位（unimplemented stub），调用时会触发恐慌（panic）。实际接收源码可使用前述 `source` 模块（module）。
+新修订号（revision）按各文件独立递增。`content` 按文件标识（file ID）借用最新状态及最近成功文本。尚未收齐时可继续补块，无效 UTF-8（invalid UTF-8）提供原始字节偏移。宿主（host）可调用 `mark_unavailable` 结束当前接收并保存原因。处理新版或失败时仍可读取最近成功的文本。用 `Arc::clone` 可以在调用结束或释放会话（session）后继续持有原文。
+
+```rust
+use std::sync::Arc;
+
+use pi_rust_outline::inventory::{FileInventory, InventoryEntry, VirtualPath};
+use pi_rust_outline::source::FileVersion;
+use pi_rust_outline::submission::{FileContentStatus, SourceSession};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let lib = FileVersion { file_id: 1, revision: 0 };
+    let codec = FileVersion { file_id: 2, revision: 0 };
+    let inventory = FileInventory::new(
+        [
+            InventoryEntry::File {
+                path: VirtualPath::new(0, "src/lib.rs")?,
+                file_id: lib.file_id,
+                rust: None,
+            },
+            InventoryEntry::File {
+                path: VirtualPath::new(0, "src/codec.rs")?,
+                file_id: codec.file_id,
+                rust: None,
+            },
+        ],
+        [],
+    )?;
+    let mut session = SourceSession::new(Arc::new(inventory), 1024);
+
+    session.begin(lib, Some(10))?;
+    let offset = session.push_chunk(lib, 0, b"mod ")?;
+    let codec_source = session.submit(codec, b"pub fn encode() {}".to_vec())?;
+    assert_eq!(codec_source.text(), "pub fn encode() {}");
+    assert_eq!(session.push_chunk(lib, offset, b"codec;")?, 10);
+    let lib_source = session.finish(lib)?;
+
+    let lib_content = session.content(lib.file_id).expect("库根在清单内");
+    assert_eq!(lib_content.latest, FileContentStatus::Published { version: lib });
+    assert!(Arc::ptr_eq(lib_content.published.expect("库根已发布"), &lib_source));
+    Ok(())
+}
+```
 
 ## 读取单文件语法树和诊断
 
