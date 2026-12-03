@@ -123,19 +123,23 @@ fn main() -> Result<(), SourceInputError> {
 # fn main() {}
 ```
 
-## 读取单文件大纲与按需定位
+## 单文件大纲（file outline）与按需定位（on-demand lookup）
 
-只有源码时，使用 `outline::FileOutline::parse(source, edition)`。已有 `ParsedFile` 时，使用 `FileOutline::from_parsed(&parsed)` 复用同次解析。大纲（outline）共享原文，独立保存声明摘要和同次语法诊断（syntax diagnostic）的副本。因此，释放原解析结果（parse result）后仍可遍历大纲并读取诊断。
+只有源码时，使用 `outline::FileOutline::parse(source, edition)`。已有 `ParsedFile` 时，使用 `FileOutline::from_parsed(&parsed)` 复用同次解析。单文件大纲（file outline）共享原文，独立保存声明摘要和同次语法诊断（syntax diagnostic）的副本。释放原解析结果（parse result）后仍可遍历（traversal）并读取诊断。
 
-用 `roots()` 读取顶层条目，或用 `nodes()` 按源码顺序读取全部条目。`children()`、`descendants()` 和 `parent()` 访问条目的词法归属。名称、显式属性（attribute）、可见性（visibility）、签名（signature）和主体（body）可从条目读取。位置可用时，用 `outline.source().slice(span)` 借用原文。含语法错误时，可读取已经确认的条目和 `diagnostics()`。
+用 `roots()` 读取顶层的大纲条目（outline node），或用 `nodes()` 按源码顺序读取全部。`children()`、`descendants()` 和 `parent()` 访问词法归属。名称、显式属性（attribute）、可见性（visibility）、签名（signature）和主体（body）的源码位置（source span）可供 `outline.source().slice(span)` 读取原文。含语法错误时，可读取已经确认的大纲条目（outline node）和 `diagnostics()`。
 
-需要查看某个条目的具体语法树（CST）时，调用 `node.syntax(&parsed)`。它比较解析键（parse key）和两边实际共享的源码文本（source text），返回该解析结果中的确切语法元素（syntax element）。手边只有大纲时，可用 `outline.parse_syntax()` 按同一份原文和 Rust 版本（edition）显式重建，再用重建结果定位不同条目。
+需要查看具体语法树（CST）中的对应节点时，调用 `node.syntax(&parsed)`。两边须有相同的解析键（parse key），并共享同一个 `SourceText` 对象。成功返回的语法元素（syntax element）借用传入的解析结果（parse result），请在取得它的线程读取。手边只有单文件大纲（file outline）时，可用 `outline.parse_syntax()` 按同一份原文和 Rust 版本（edition）显式重建，再复用返回的 `ParsedFile`。
+
+按需定位（on-demand lookup）失败会返回大纲关联错误（outline link error）。`ParseKeyMismatch` 表示文件版本（file version）或 Rust 版本（edition）不同，`SourceMismatch` 表示解析键（parse key）相同而源码文本（source text）是不同对象，`NodeUnavailable` 表示有效非空位置或确切语法节点无法确认。
+
+例如，文件顶层的 `{ mod nested; }` 有语法错误。解析器（parser）保留花括号及内部模块时，单文件大纲（file outline）将 `nested` 留在该块下，并保留语法诊断（syntax diagnostic）。对这个块按需定位（on-demand lookup）会取得原 `ERROR` 节点。
 
 ```rust
 # #[cfg(feature = "syntax")]
 use std::sync::Arc;
 # #[cfg(feature = "syntax")]
-use pi_rust_outline::outline::{FileOutline, ModuleForm, OutlineNodeKind};
+use pi_rust_outline::outline::{FileOutline, ModuleForm, OutlineLinkError, OutlineNodeKind};
 # #[cfg(feature = "syntax")]
 use pi_rust_outline::source::{FileVersion, SourceText};
 # #[cfg(feature = "syntax")]
@@ -148,8 +152,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         revision: 0,
     };
     let bytes = "mod 数据;\nfn broken() { let _ =; }".as_bytes().to_vec();
-    let source = SourceText::from_bytes(version, bytes, 1024)?;
-    let parsed = ParsedFile::parse(Arc::new(source), RustEdition::Rust2021);
+    let source = Arc::new(SourceText::from_bytes(version, bytes, 1024)?);
+    let parsed = ParsedFile::parse(Arc::clone(&source), RustEdition::Rust2021);
     let outline = FileOutline::from_parsed(&parsed);
     let module = outline.roots().next().expect("顶层模块");
 
@@ -159,8 +163,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
     let element = module.syntax(&parsed)?;
     assert_eq!(element.span(), module.span());
-    assert_eq!(element.span().and_then(|span| outline.source().slice(span)), Some("mod 数据;"));
+    assert_eq!(
+        element.span().and_then(|span| outline.source().slice(span)),
+        Some("mod 数据;"),
+    );
     assert!(!outline.diagnostics().is_empty());
+    let other = ParsedFile::parse(source, RustEdition::Rust2018);
+    assert!(matches!(
+        module.syntax(&other),
+        Err(OutlineLinkError::ParseKeyMismatch { .. })
+    ));
     Ok(())
 }
 # #[cfg(not(feature = "syntax"))]

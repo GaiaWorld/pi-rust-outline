@@ -64,8 +64,8 @@ fn outline_input_inner(
     tree: &Parse<SourceFile>,
     diagnostics: &[SyntaxDiagnostic],
 ) -> (Arc<SourceText>, SourceFile, Vec<SyntaxDiagnostic>) {
-    // 共享原文和同一底层树。大纲独立持有同次语法诊断（syntax diagnostic），
-    // 逐个复制已收集的消息和位置，避免重新执行树验证（tree validation）。
+    // 共享原文和同一具体语法树（CST）。单文件大纲（file outline）独立持有同次语法诊断
+    // （syntax diagnostic），逐个复制已收集的消息和位置，避免再次执行树验证（tree validation）。
     let diagnostics = diagnostics
         .iter()
         .map(|diagnostic| SyntaxDiagnostic {

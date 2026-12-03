@@ -1,4 +1,4 @@
-//! 通过公开接口（API）验证单文件大纲（file outline）与同源语法节点定位。
+//! 通过公开接口（API）验证单文件大纲（file outline）与语法节点的按需定位（on-demand lookup）。
 //! 夹具（fixture）全在内存中构造，同一组断言可在原生进程和浏览器专用工作线程
 //! （Dedicated Web Worker）执行。
 
@@ -54,7 +54,7 @@ fn declared_name<'a>(outline: &FileOutline, node: &OutlineNode<'a>) -> Option<&'
 
 // @trace 1
 /// `FileOutline::parse` 与 `from_parsed` 对整份和分块接收后完成的源码给出相同条目、
-/// 同序诊断和原文字节。释放 `ParsedFile` 后验证大纲（outline）的独立持有。
+/// 同序诊断和原文字节。释放 `ParsedFile` 后验证单文件大纲（file outline）的独立持有。
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn test_constructors_preserve_same_parse_and_independent_diagnostics() {
     let raw = "#![allow(dead_code)]\r\nmod 中文;\r\nfn broken() { let _ =; }\r\nfn after() {}\r\n";
@@ -457,11 +457,38 @@ fn test_imports_and_extern_declarations_preserve_explicit_evidence() {
         }
     ));
     assert!(!outline.diagnostics().is_empty());
+
+    let absolute = parse_outline("use ::{x}; use ::*; use pkg::?::tail; use ::std::convert;");
+    let branches: Vec<_> = absolute
+        .roots()
+        .map(|node| node.children().next().unwrap())
+        .collect();
+    assert_eq!(branches.len(), 4);
+    for (index, expected) in ["::", "::", "pkg::?::tail", "::std::convert"]
+        .into_iter()
+        .enumerate()
+    {
+        let OutlineNodeKind::UseTree {
+            form, path_span, ..
+        } = branches[index].kind()
+        else {
+            panic!("需要导入树（use tree）分支");
+        };
+        assert!(matches!(
+            (index, form),
+            (0, UseTreeForm::Group)
+                | (1, UseTreeForm::Glob)
+                | (2, UseTreeForm::Incomplete)
+                | (3, UseTreeForm::Path)
+        ));
+        assert_eq!(original(&absolute, path_span), Some(expected));
+    }
 }
 
 // @trace 5
 /// `signature_span` 和 `body_span` 按语法角色划分泛型、宏参数和宏词元树（token tree）。
-/// 在普通语句、表达式及类型中保留真正的宏调用，宏词元树中的文字只作为原文。
+/// 在普通语句、表达式及类型中保留宏调用（macro call）和归属的属性（attribute）。
+/// 宏词元树（token tree）中的文字作为原文读取。
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn test_macros_and_signature_boundaries_follow_ast_roles() {
     let outline = parse_outline(concat!(
@@ -469,7 +496,7 @@ fn test_macros_and_signature_boundaries_follow_ast_roles() {
         "pub macro define($e:expr) { $e }\n",
         "macro brace { () => {} }\n",
         "pkg::invoke! { mod ghost; }\n",
-        "fn f<const N: usize>() where [u8; { 1 }]: Copy { pkg::eval!(1); let _ = pkg::eval!(2); }\n",
+        "fn f<const N: usize>() where [u8; { 1 }]: Copy { #[cfg(any())] pkg::eval!(1); let _ = pkg::eval!(2); }\n",
         "type Produced = pkg::ty!();\n",
         "macro unfinished($e:expr)",
     ));
@@ -510,7 +537,7 @@ fn test_macros_and_signature_boundaries_follow_ast_roles() {
     );
     assert_eq!(
         original(&outline, roots[4].body_span()),
-        Some("{ pkg::eval!(1); let _ = pkg::eval!(2); }")
+        Some("{ #[cfg(any())] pkg::eval!(1); let _ = pkg::eval!(2); }")
     );
     let calls: Vec<_> = roots[4].children().collect();
     assert_eq!(calls.len(), 2);
@@ -521,6 +548,16 @@ fn test_macros_and_signature_boundaries_follow_ast_roles() {
         assert_eq!(original(&outline, path_span), Some("pkg::eval"));
         assert_eq!(original(&outline, call.body_span()), Some(body));
     }
+    let explicit: Vec<_> = calls[0]
+        .attributes()
+        .map(|span| original(&outline, Some(span)).unwrap())
+        .collect();
+    assert_eq!(explicit, ["#[cfg(any())]"]);
+    assert!(calls[1].attributes().next().is_none());
+    let parsed = outline.parse_syntax();
+    let located = calls[0].syntax(&parsed).unwrap();
+    assert_eq!(located.kind_name(), "MACRO_CALL");
+    assert_eq!(original(&outline, located.span()), Some("pkg::eval!(1)"));
     let type_macro = roots[5].children().next().unwrap();
     assert!(matches!(
         type_macro.kind(),
@@ -537,7 +574,7 @@ fn test_macros_and_signature_boundaries_follow_ast_roles() {
 
 // @trace 6
 /// `FileOutline` 保留已识别的残缺模块和实现，区分缺失的字段与存在的原文证据。
-/// 空和仅含普通注释（ordinary comment）的文件没有大纲条目或诊断。
+/// 空文件和仅含闭合普通注释（ordinary comment）的夹具（fixture）中，条目数和诊断数均为零。
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn test_error_recovery_keeps_known_parts_and_empty_outlines() {
     for raw in ["", "// 中文\r\n/* 普通注释 */"] {
@@ -548,6 +585,13 @@ fn test_error_recovery_keeps_known_parts_and_empty_outlines() {
         assert!(outline.diagnostics().is_empty());
         assert_eq!(outline.source().text(), raw);
     }
+    let unattached = parse_outline("#![allow(unused)]\n#[cfg(any())]");
+    assert!(unattached.nodes().next().is_none());
+    let file_attributes: Vec<_> = unattached
+        .attributes()
+        .map(|span| original(&unattached, Some(span)).unwrap())
+        .collect();
+    assert_eq!(file_attributes, ["#![allow(unused)]"]);
 
     let outline = parse_outline("mod ;\nimpl Trait for {}\nmod known\nmod open { fn usable() {}");
     let roots: Vec<_> = outline.roots().collect();
@@ -588,6 +632,43 @@ fn test_error_recovery_keeps_known_parts_and_empty_outlines() {
         Some("usable")
     );
     assert!(!outline.diagnostics().is_empty());
+
+    let braces = parse_outline("{ #![allow(unused)] mod nested; } mod sibling;");
+    let roots: Vec<_> = braces.roots().collect();
+    assert_eq!(roots.len(), 2);
+    assert!(matches!(roots[0].kind(), OutlineNodeKind::Block));
+    assert_eq!(
+        original(&braces, roots[0].body_span()),
+        Some("{ #![allow(unused)] mod nested; }")
+    );
+    let nested = roots[0].children().next().unwrap();
+    assert_eq!(declared_name(&braces, &nested), Some("nested"));
+    assert_eq!(nested.parent().unwrap().span(), roots[0].span());
+    assert_eq!(declared_name(&braces, &roots[1]), Some("sibling"));
+    assert_eq!(
+        original(&braces, roots[0].attributes().next()),
+        Some("#![allow(unused)]")
+    );
+    assert!(braces.attributes().next().is_none());
+    assert!(braces
+        .diagnostics()
+        .iter()
+        .any(|diagnostic| diagnostic.message() == "expected an item"));
+    let parsed = braces.parse_syntax();
+    let node = roots[0].syntax(&parsed).unwrap();
+    assert_eq!(node.kind_name(), "ERROR");
+    assert_eq!(node.span(), roots[0].span());
+    assert_eq!(nested.syntax(&parsed).unwrap().kind_name(), "MODULE");
+
+    let unclosed = parse_outline("{ mod inside;");
+    let root = unclosed.roots().next().unwrap();
+    assert!(matches!(root.kind(), OutlineNodeKind::Block));
+    assert_eq!(original(&unclosed, root.body_span()), Some("{ mod inside;"));
+    assert_eq!(
+        declared_name(&unclosed, &root.children().next().unwrap()),
+        Some("inside")
+    );
+    assert!(!unclosed.diagnostics().is_empty());
 }
 
 // @trace 7

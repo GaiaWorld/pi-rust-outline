@@ -9,6 +9,9 @@ fn extract_inner(
 ) -> (Vec<OutlineRecord>, Vec<ByteRange>, usize) {
     let mut attributes: Vec<_> = tree
         .attrs()
+        // 语法错误恢复（error recovery）可能把孤立外层属性留在文件根下。
+        // 只有内层属性（inner attribute）归属整个文件。
+        .filter(|attribute| attribute.kind().is_inner())
         .filter_map(|attribute| ast_range(source, Some(attribute)))
         .collect();
     let file_attribute_end = attributes.len();
@@ -16,8 +19,8 @@ fn extract_inner(
     let mut parents: Vec<usize> = Vec::new();
     let mut depth = 0;
 
-    // Rowan 按具体语法树（CST）发出进入和离开事件。只将大纲条目放入父级栈，
-    // 语法包装节点上的深度仍参与之后的精确定位。
+    // Rowan 按具体语法树（CST）发出进入和离开事件。栈（stack）中保存未离开的大纲条目
+    // （outline node）。语法包装节点的深度也参与按需定位（on-demand lookup）。
     for event in tree.syntax().preorder() {
         match event {
             WalkEvent::Enter(node) => {
@@ -42,8 +45,10 @@ fn extract_inner(
                     continue;
                 }
                 parents.pop();
-                if records[index].syntax_kind == SyntaxKind::BLOCK_EXPR
-                    && records.len() == index + 1
+                if matches!(
+                    records[index].syntax_kind,
+                    SyntaxKind::BLOCK_EXPR | SyntaxKind::ERROR
+                ) && records.len() == index + 1
                 {
                     // 块作用域（block scope）仅为需要归属的下级保留。无下级的块
                     // 位于两个表的末尾，可以撤去且不改变已交付记录的相对位置。
@@ -119,17 +124,29 @@ fn outline_record(
                 UseTreeForm::Group
             } else if branch.star_token().is_some() {
                 UseTreeForm::Glob
-            } else if path
-                .as_ref()
-                .and_then(ast::Path::segment)
-                .and_then(|segment| segment.name_ref())
-                .is_some()
-            {
+            } else if path.as_ref().is_some_and(|path| {
+                // 残缺的中间路径段也可能有一个可读的末段。逐段确认名称。
+                std::iter::once(path.clone())
+                    .chain(path.qualifiers())
+                    .all(|part| {
+                        part.segment()
+                            .and_then(|segment| segment.name_ref())
+                            .is_some()
+                    })
+            }) {
                 UseTreeForm::Path
             } else {
                 UseTreeForm::Incomplete
             });
-            kind_fields.path = ast_range(source, path);
+            // 绝对组导入（grouped import）和通配导入（glob import）的独立前缀
+            // :: 是直接词元（token），常规路径内的 :: 则随路径一起保留。
+            kind_fields.path = if path.is_some() {
+                ast_range(source, path)
+            } else {
+                branch
+                    .coloncolon_token()
+                    .and_then(|token| byte_range(source, token.text_range()))
+            };
             kind_fields.alias = branch.rename().map(|rename| alias_range(source, rename));
             ast_range(source, group)
         }
@@ -149,7 +166,7 @@ fn outline_record(
             let mut trees = node.children().filter_map(ast::TokenTree::cast);
             let first = trees.next();
             // 括号开头的第一棵词元树（token tree）是参数。即使缺失下一棵树，
-            // 参数也仍属于签名。花括号开头的唯一词元树则是宏主体。
+            // 参数仍属于签名（signature）。花括号开头的唯一词元树是主体（body）。
             let body = if first
                 .as_ref()
                 .is_some_and(|tree| tree.l_paren_token().is_some())
@@ -169,7 +186,7 @@ fn outline_record(
             ast_range(source, call.token_tree())
         }
         SyntaxKind::BLOCK_EXPR => {
-            // 函数体已有函数条目承接。同一函数签名中更深的块仍有自己的词法作用域。
+            // 函数体已有函数条目承接。签名（signature）里更深的块保留自己的词法作用域。
             if node
                 .parent()
                 .is_some_and(|parent| parent.kind() == SyntaxKind::FN)
@@ -178,6 +195,16 @@ fn outline_record(
             }
             ast_range(source, ast::BlockExpr::cast(node.clone())?.stmt_list())
         }
+        SyntaxKind::ERROR => {
+            // 固定解析器（parser）把可恢复的花括号块放在以直接左花括号开头的
+            // ERROR 节点中。沿用这个边界，不把其中的声明移到外层容器。
+            let opening = first_declaration_part(node)?;
+            if opening.kind() != SyntaxKind::L_CURLY {
+                return None;
+            }
+            let range = TextRange::new(opening.text_range().start(), node.text_range().end());
+            byte_range(source, range)
+        }
         SyntaxKind::RECORD_FIELD
         | SyntaxKind::TUPLE_FIELD
         | SyntaxKind::TYPE_ALIAS
@@ -185,6 +212,24 @@ fn outline_record(
         _ => return None,
     };
     let start_attribute = attributes.len();
+    if syntax_kind == SyntaxKind::MACRO_CALL {
+        let wrapper = node.parent().filter(|parent| {
+            matches!(
+                parent.kind(),
+                SyntaxKind::MACRO_EXPR | SyntaxKind::MACRO_PAT | SyntaxKind::MACRO_TYPE
+            )
+        });
+        if let Some(wrapper) = wrapper {
+            // 表达式、模式或类型中的宏调用（macro call）可由外层语法节点承接显式
+            // 属性（attribute）。属性归该调用，定位仍使用 MACRO_CALL 节点的范围。
+            attributes.extend(
+                wrapper
+                    .children()
+                    .filter_map(ast::Attr::cast)
+                    .filter_map(|attribute| ast_range(source, Some(attribute))),
+            );
+        }
+    }
     if let Some(owner) = ast::AnyHasAttrs::cast(node.clone()) {
         attributes.extend(
             ast::attrs_including_inner(&owner)
@@ -197,6 +242,15 @@ fn outline_record(
         attributes.extend(
             statements
                 .attrs()
+                .filter(|attribute| attribute.kind().is_inner())
+                .filter_map(|attribute| ast_range(source, Some(attribute))),
+        );
+    }
+    if syntax_kind == SyntaxKind::ERROR {
+        // 恢复的块由 ERROR 自身承接其内层属性（inner attribute）。
+        attributes.extend(
+            node.children()
+                .filter_map(ast::Attr::cast)
                 .filter(|attribute| attribute.kind().is_inner())
                 .filter_map(|attribute| ast_range(source, Some(attribute))),
         );
@@ -255,10 +309,7 @@ fn signature_range(
     node: &SyntaxNode,
     body: Option<&ByteRange>,
 ) -> Option<ByteRange> {
-    let first = node
-        .children_with_tokens()
-        // 文档注释（doc comment）也会成为独立语法节点，随前置属性一起越过。
-        .find(|part| !part.kind().is_trivia() && !ast::AnyAttr::can_cast(part.kind()))?;
+    let first = first_declaration_part(node)?;
     let start = u32::from(first.text_range().start());
     let end = body.map(|range| range.start).unwrap_or_else(|| {
         node.children_with_tokens()
@@ -269,6 +320,12 @@ fn signature_range(
     let text = source.slice(source.span(start, end)?)?;
     let end = start + text.trim_end().len() as u32;
     (start < end).then_some(start..end)
+}
+
+fn first_declaration_part(node: &SyntaxNode) -> Option<ra_ap_syntax::SyntaxElement> {
+    // 文档注释（doc comment）和显式属性（attribute）都可形成独立的前置节点。
+    node.children_with_tokens()
+        .find(|part| !part.kind().is_trivia() && !ast::AnyAttr::can_cast(part.kind()))
 }
 
 fn ast_range(source: &SourceText, node: Option<impl AstNode>) -> Option<ByteRange> {
@@ -368,8 +425,8 @@ fn kind_inner<'a>(
         SyntaxKind::MACRO_CALL => OutlineNodeKind::MacroCall {
             path_span: span_inner(source, fields.path.as_ref()),
         },
-        SyntaxKind::BLOCK_EXPR => OutlineNodeKind::Block,
-        _ => unreachable!("大纲条目只保存提取时识别的语法种类（syntax kind）"),
+        SyntaxKind::BLOCK_EXPR | SyntaxKind::ERROR => OutlineNodeKind::Block,
+        _ => unreachable!("大纲条目（outline node）只保存提取时识别的语法种类（syntax kind）"),
     }
 }
 
@@ -410,9 +467,9 @@ fn format_link_error_inner(
             formatter,
             "解析键（parse key）不同，期望 {expected:?}，实际 {actual:?}"
         ),
-        OutlineLinkError::SourceMismatch => {
-            formatter.write_str("大纲与解析结果引用不同的源码文本（source text）")
-        }
+        OutlineLinkError::SourceMismatch => formatter.write_str(
+            "单文件大纲（file outline）与解析结果（parse result）引用不同的源码文本（source text）",
+        ),
         OutlineLinkError::NodeUnavailable => {
             formatter.write_str("无法定位对应的语法节点（syntax node）")
         }
