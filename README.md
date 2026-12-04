@@ -1,20 +1,34 @@
 # pi-rust-outline
 
-本库的目标是生成和比较 Rust 源码的具体语法树（CST）和模块大纲（module outline）。当前版本提供文件清单（inventory）、整文件和分块接收、逐文件发布、UTF-8 编码（encoding）校验及源码位置（source span）读取。可生成单文件解析（single-file parsing）结果、单文件大纲（file outline）、目录大纲（directory outline）和逻辑模块树（logical module tree），也可在构造时同步提取注释（comment）。
+本库读取 Rust 源码，生成和比较具体语法树（CST）与模块大纲（module outline）。适合编辑器（editor）、源码浏览器（source browser）及文档工具（documentation tool）按原始位置展示语法、声明和注释（comment）。输入文件的内容、目录清单和构建配置由调用方提供。读取文件、解析 Cargo 清单、宏展开（macro expansion）和名称解析（name resolution）由调用方或其工具负责。
 
-目标平台为 Linux、Windows、Android 和 `wasm32-unknown-unknown`。本库使用 Rust 2021。源码输入和单文件解析（single-file parsing）已使用默认工具链（toolchain）的 `rustc 1.99.0-nightly (eff8269f7)`，在 Linux、Windows 原生环境和浏览器专用工作线程（Dedicated Web Worker）通过运行测试。最低支持 Rust 版本（MSRV）随发布验证（release verification）确定。
+本库使用 Rust 2021。已验证的工具链（toolchain）为 `rustc 1.99.0-nightly (eff8269f7)`。验证范围包括默认、`syntax` 和 `json` 的调试配置，以及 `json` 的发布配置。
+
+| 目标三元组（target triple） | 已验证范围 |
+| --- | --- |
+| `x86_64-unknown-linux-gnu` | Linux 原生编译和运行 |
+| `wasm32-unknown-unknown` | 交叉编译（cross-compilation），在浏览器专用工作线程（Dedicated Web Worker）运行 |
+| `x86_64-linux-android` | 交叉编译（cross-compilation），在 Android 9 API 28 虚拟设备运行 |
+| `x86_64-pc-windows-msvc` | 交叉编译（cross-compilation）和链接（linking），完整原生运行仍待验证 |
+
+本库目前未声明统一的最低支持 Rust 版本（MSRV）。开启 `syntax` 或 `json` 时，固定的解析器（parser）`ra_ap_syntax 0.0.369` 要求 Rust 1.98 或更新版本。传入 `RustEdition` 可分别选择 Rust 2015、2018、2021 或 2024 的解析规则。
 
 ## 使用前须了解的术语
 
 - 文件版本（file version）用 `source::FileVersion` 表示，含文件标识（file ID）和修订号（revision）。调用方在自己的会话（session）内分配，两个值都可为零。同一身份对应同一份已完成源码。
 - 源码文本（source text）用 `source::SourceText` 表示，保留全部原始字节，包括字节顺序标记（BOM）、CRLF 和解释器声明（shebang）。用 `version()` 取得文件版本（file version），用 `text()` 借用原文。
 - 源码位置（source span）用 `source::SourceSpan` 表示，记录文件版本（file version）与原始 UTF-8 的起始字节（start byte）、结束字节（end byte）。两端位于字符边界，范围含起点、不含终点。
+- 具体语法树（CST）保留语法节点和词元（token），适合精确读取位置和原文。单文件大纲（file outline）归纳声明，适合导航。目录大纲（directory outline）按文件路径浏览，逻辑模块树（logical module tree）按某个编译实例（crate instance）的实际模块关系浏览。同一文件可在不同编译实例中对应不同模块。
 
 ## Cargo 功能开关（feature）
 
-默认构建提供文件清单（inventory）、源码输入和文件内容提交（file content submission）。启用 `syntax` 功能开关（feature）可使用单文件解析（single-file parsing）、单文件大纲（file outline）、目录大纲（directory outline）、逻辑模块树（logical module tree）、注释提取（comment extraction）、外部库依赖（external crate dependency）查询，以及快照（snapshot）和分页（pagination）。固定版 `ra_ap_syntax 0.0.369` 解析器（parser）要求 Rust 1.98 或更高版本。
+| 配置 | 可用功能 |
+| --- | --- |
+| 默认，`pi-rust-outline = "0.1"` | 文件清单（inventory）、源码输入和文件内容提交（file content submission），无运行依赖（runtime dependency） |
+| `syntax` | 单文件解析（single-file parsing）、两种视图及其关联、目录大纲（directory outline）、逻辑模块树（logical module tree）、注释提取（comment extraction）、外部库依赖（external crate dependency）查询、快照（snapshot）、分页（pagination）、跨版本比较（diff）、字符图（text diagram）及自定义编解码器（codec） |
+| `json` | 自动开启 `syntax`，增加基于 `serde_json` 的默认 JSON 编解码器（default JSON codec） |
 
-启用 `syntax` 时，在最终应用的 `Cargo.toml` 中使用以下配置。
+启用 `syntax` 时，在最终应用的 `Cargo.toml` 中使用以下配置。需要默认 JSON 编解码器（default JSON codec）时，将 `features = ["syntax"]` 改为 `features = ["json"]`。两者需要相同的追踪（tracing）及同步释放（synchronous drop）配置。
 
 ```toml
 [dependencies]
@@ -24,9 +38,18 @@ tracing = { version = "0.1", default-features = false, features = ["max_level_of
 
 这些追踪（tracing）设置使解析器（parser）在调试构建（debug build）和发布构建（release build）中都跳过追踪登记。同一依赖图（dependency graph）中使用同版 `tracing` 的其他代码也受过滤设置影响。请确保该版 `tracing` 未启用 `log` 或 `log-always` 日志桥接（log bridge）。用 `cargo tree -e features -i tracing` 查询实际启用的功能开关（feature）。
 
-在最终应用的 `.cargo/config.toml` 中为目标加入同步释放（synchronous drop）参数。下面以浏览器目标为例。原生平台按实际构建的目标三元组（target triple）配置，并把参数合入目标已有的编译参数（rustflags）。
+在最终应用的 `.cargo/config.toml` 中为实际构建的目标加入同步释放（synchronous drop）参数。按需保留下列目标，并把参数合入该目标已有的编译参数（rustflags）。
 
 ```toml
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["--cfg", "no_salsa_async_drops"]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["--cfg", "no_salsa_async_drops"]
+
+[target.x86_64-linux-android]
+rustflags = ["--cfg", "no_salsa_async_drops"]
+
 [target.wasm32-unknown-unknown]
 rustflags = ["--cfg", "no_salsa_async_drops"]
 ```
@@ -34,6 +57,8 @@ rustflags = ["--cfg", "no_salsa_async_drops"]
 参数须同时到达本库和解析器（parser）依赖。在缺少该参数时，本库的解析模块（module）会报告编译错误。
 
 生成启用 `syntax` 的文档时，也将 `--cfg no_salsa_async_drops` 合入 `RUSTDOCFLAGS`。
+
+复制示例时，将所需配置加到调用方项目，再把生成文档里的代码放进 `src/main.rs`。从 Markdown 复制时跳过代码块中以 `# ` 开头的 Rustdoc 隐藏行（hidden line）。
 
 ## 登记和查询文件清单（inventory）
 
@@ -43,7 +68,7 @@ rustflags = ["--cfg", "no_salsa_async_drops"]
 
 `FileInventory::new` 可接收列齐范围（complete directory scope），每个范围覆盖一个已登记或自动补足的目录及其子树。完全一致的清单条目（inventory entry）合并。`InventoryError` 报告路径冲突、文件标识（file ID）冲突和无效的列齐范围（complete directory scope），并包含涉及的路径或标识。
 
-`lookup` 返回已列出（listed）、确认缺失（missing）、未知（unknown）或未登记的根（outside roots）。 `entries` 按根标识（root ID）和路径遍历（traversal）。可用同一文件标识（file ID）提交源码，并通过 `path_of` 反查路径。
+`lookup` 返回已列出（listed）、确认缺失（missing）、未知（unknown）或未登记的根（outside roots）。`entries` 按根标识（root ID）和路径遍历（traversal）。可用同一文件标识（file ID）提交源码，并通过 `path_of` 反查路径。Rust 文件类别由显式标记或后缀决定。对内容的语法判断由解析结果（parse result）的诊断（diagnostic）提供。
 
 ```rust
 use pi_rust_outline::inventory::{FileInventory, InventoryEntry, InventoryLookup, VirtualPath};
@@ -220,8 +245,6 @@ fn main() -> Result<(), SourceInputError> {
 
 按需定位（on-demand lookup）失败会返回大纲关联错误（outline link error）。`ParseKeyMismatch` 表示文件版本（file version）或 Rust 版本（edition）不同，`SourceMismatch` 表示解析键（parse key）相同而源码文本（source text）是不同对象，`NodeUnavailable` 表示有效非空位置或确切语法节点无法确认。
 
-例如，文件顶层的 `{ mod nested; }` 有语法错误。解析器（parser）保留花括号及内部模块时，单文件大纲（file outline）将 `nested` 留在该块下，并保留语法诊断（syntax diagnostic）。对这个块按需定位（on-demand lookup）会取得原 `ERROR` 节点。
-
 ```rust
 # #[cfg(feature = "syntax")]
 use std::sync::Arc;
@@ -265,6 +288,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 # #[cfg(not(feature = "syntax"))]
 # fn main() {}
 ```
+
+文件顶层的 `{ mod nested; }` 则是语法恢复（error recovery）的例子。解析器（parser）保留花括号及内部模块时，单文件大纲（file outline）将 `nested` 留在该块下，并保留语法诊断（syntax diagnostic）。对这个块按需定位（on-demand lookup）会取得原 `ERROR` 节点。
 
 ## 目录大纲（directory outline）
 
@@ -328,9 +353,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 逻辑模块树（logical module tree）
 
-启用 `syntax` 功能开关（feature）后，可直接提交根文件、清单及相应 Rust 源码。构建规则以调用方给出的条件配置和路径映射为准。
+启用 `syntax` 功能开关（feature）后，提交清单、根文件及其余已知 Rust 源码。直接用已有配置填写 `BuildContext` 即可。与 Cargo 集成的调用方可从 `cargo metadata` 的目标信息读取 `src_path` 和 `edition`，再传入当前编译的 `cfg`。若 `cfg_complete` 为 `false`，尚缺条件事实的模块可保持待定。每个编译实例（crate instance）指定自己的根、目标三元组（target triple）、Rust 版本（edition）和条件配置。同一会话（session）可登记来自多个工作区（workspace）成员的文件，文件内容可先后或交错到达。
 
-用 `ModuleSources::capture` 在同一份清单和会话上捕获模块源码（module sources）。每次 `ModuleTree::build` 消费一个构建上下文（build context），以指定根、Rust 版本（edition）及条件配置构建一棵树。相同的捕获可供多个编译实例（crate instance）使用，并可同时查看目录大纲（directory outline）。模块实例（module instance）可读取其原声明、路径候选（path candidate）及已有定义。
+用 `ModuleSources::capture` 在同一份清单和会话上捕获模块源码（module sources）。同一份捕获可供多个编译实例（crate instance）使用。模块实例（module instance）的 `declaration` 指向原声明，`definition` 指向可用定义的单文件大纲和原文位置。用 `resolution` 区分已经解析、等待清单、等待源码、确认缺失或路径冲突。用 `activity` 查询条件激活状态，用 `limit_reached` 查询本次构建预算（budget）是否提前结束。
 
 ```rust
 # #[cfg(feature = "syntax")]
@@ -351,15 +376,20 @@ use pi_rust_outline::syntax::RustEdition;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = VirtualPath::new(0, "src/lib.rs")?;
     let inventory = Arc::new(FileInventory::new(
-        [InventoryEntry::File {
-            path: root.clone(),
-            file_id: 1,
-            rust: None,
-        }],
+        [
+            InventoryEntry::File { path: root.clone(), file_id: 1, rust: None },
+            InventoryEntry::File {
+                path: VirtualPath::new(0, "src/decoder.rs")?,
+                file_id: 2,
+                rust: None,
+            },
+        ],
         [VirtualPath::new(0, "src")?],
     )?);
     let mut session = SourceSession::new(Arc::clone(&inventory), 1024);
-    session.submit(FileVersion { file_id: 1, revision: 0 }, b"mod local {}".to_vec())?;
+    // 先发布子文件也可解析跨文件声明。
+    session.submit(FileVersion { file_id: 2, revision: 0 }, b"pub fn decode() {}".to_vec())?;
+    session.submit(FileVersion { file_id: 1, revision: 0 }, b"mod decoder;".to_vec())?;
     let sources = ModuleSources::capture(&inventory, &session, [])?;
     let tree = ModuleTree::build(&sources, BuildContext {
         crate_instance_id: 1,
@@ -376,9 +406,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         nodes: NonZeroU32::new(32).expect("节点预算至少为一"),
         candidates: 16,
     })?;
-    let module = tree.root().children().next().expect("内联模块");
-    let definition = module.definition().expect("内联模块的主体");
-    assert_eq!(module.name(), Some("local"));
+    let module = tree.root().children().next().expect("外置模块");
+    let definition = module.definition().expect("在子文件中找到的定义");
+    assert_eq!(module.name(), Some("decoder"));
+    assert_eq!(module.declaration().unwrap().span().unwrap().version().file_id, 1);
+    assert_eq!(definition.span.version().file_id, 2);
     assert_eq!(definition.outline.key().version, definition.span.version());
     Ok(())
 }
@@ -388,14 +420,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 注释（comment）的读取、同步验证及提取
 
-启用 `syntax`，并使用上文所需的同步释放（synchronous drop）和追踪（tracing）配置。`comments::parse_syntax`、`parse_outline` 或 `parse_views` 可在生成选定视图时同步提取同一份注释结果。读取已有语法树可使用 `CommentIndex::from_syntax`，按需从大纲重新读取可用 `CommentIndex::from_outline`。
+启用 `syntax` 后，`comments::parse_syntax`、`parse_outline` 或 `parse_views` 可在生成选定视图时同步提取注释。用 `CommentIndex::from_syntax` 或 `CommentIndex::from_outline` 从已有结果建立注释索引（comment index）。`comments` 遍历完整注释，`for_outline` 和 `for_syntax` 查询确切归属的注释。用 `raw` 读取带符号的原始注释，`body` 读取正文，`owner` 查看可确认的归属。
 
-默认提取 `//@to_design` 的同行正文和 Rust 文档注释中显式闭合的顶层 Mermaid 围栏（fenced code block）。通过 `CommentOptions` 设置内置规则和资源预算（budget），通过可选 Rust 闭包（closure）处理嵌套文档或其它格式，并提交自定义提取、诊断或停止请求。注释不合格时仍可读取原文和原因。只有通过 Rust 检查的组才交给回调（callback）。
+默认提取 `//@to_design` 的同行正文，以及归属可确认的 Rust 文档注释中显式闭合的顶层 Mermaid 围栏（fenced code block）。符合紧邻规则的设计标记可关联类型或函数，独立设计标记也可保留提取结果。用 `runs` 读取未闭合围栏的位置。
+
+用 `CommentOptions` 设置内置规则和资源预算（budget）。可在生成视图时传入同步回调（callback），也可在已有索引上调用 `extract`，用 `CommentSelection` 验证选定的注释。每次回调接收一组符合 Rust 规则的注释，可返回所选正文范围、自定义字段、诊断（diagnostic）或停止请求。每个范围须落在选中组内的一条注释正文中。用 `runs` 查看无效返回、回调错误及跳过原因。返回错误或无效范围时不提交该组结果。
 
 ```rust
 # #[cfg(feature = "syntax")]
 use pi_rust_outline::{
-    comments::{parse_views, CommentOptions, ExtractedKind},
+    comments::{parse_views, CommentCapture, CommentGroup, CommentOptions, CommentResponse, ExtractedKind},
     source::{FileVersion, SourceText},
     syntax::RustEdition,
 };
@@ -403,18 +437,54 @@ use pi_rust_outline::{
 use std::sync::Arc;
 # #[cfg(feature = "syntax")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let bytes = "//@to_design: 先检查输入\nfn decode() {}\n".as_bytes().to_vec();
+    let text = concat!(
+        "//@to_design: 先检查输入\n",
+        "/// # 流程\n",
+        "/// ``` mermaid\n",
+        "/// flowchart LR\n",
+        "/// A --> B\n",
+        "/// ```\n",
+        "fn decode() {}\n",
+    );
+    let bytes = text.as_bytes().to_vec();
     let source = Arc::new(SourceText::from_bytes(FileVersion { file_id: 1, revision: 0 }, bytes, 1024)?);
-    let (parsed, outline, extracted) = parse_views(source, RustEdition::Rust2021, CommentOptions::default(), None);
+
+    // 此回调提取自定义标题，正文由原始字节范围指定。
+    let mut capture_section = |group: CommentGroup<'_>| {
+        let heading = group.comments().find(|comment| comment.body().trim() == "# 流程");
+        Ok(match heading {
+            Some(comment) => CommentResponse::Applied {
+                captures: vec![CommentCapture {
+                    category: "section".into(),
+                    parts: vec![comment.body_span()],
+                    fields: Default::default(),
+                }],
+                diagnostics: vec![],
+            },
+            None => CommentResponse::NotApplicable,
+        })
+    };
+    let (parsed, outline, extracted) = parse_views(
+        source, RustEdition::Rust2021, CommentOptions::default(), Some(&mut capture_section),
+    );
     let function = outline.roots().next().expect("函数条目");
-    let design = extracted.for_outline(&function)?.next().expect("设计说明");
-    assert_eq!(design.kind(), &ExtractedKind::Design);
+    assert!(extracted.index().for_outline(&function)?
+        .any(|comment| comment.raw() == "/// ``` mermaid"));
+    let records = extracted.for_outline(&function)?.collect::<Vec<_>>();
+    let design = records.iter().find(|item| item.kind() == &ExtractedKind::Design).expect("设计说明");
     assert_eq!(design.text(), "先检查输入");
+    assert!(records.iter().any(|item| {
+        item.kind() == &ExtractedKind::Mermaid && item.text() == "flowchart LR\nA --> B"
+    }));
+    assert!(records.iter().any(|item| {
+        matches!(item.kind(), ExtractedKind::Custom(category) if category == "section")
+            && item.text().trim() == "# 流程"
+    }));
     let syntax = design.owner().expect("相邻声明").syntax(&parsed)?;
     assert_eq!(syntax.kind_name(), "FN");
-    assert_eq!(extracted.for_syntax(&syntax)?.count(), 1);
-#   Ok(())
-# }
+    assert_eq!(extracted.for_syntax(&syntax)?.count(), records.len());
+    Ok(())
+}
 # #[cfg(not(feature = "syntax"))]
 # fn main() {}
 ```
@@ -427,49 +497,89 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```rust
 # #[cfg(feature = "syntax")]
-# {
-use std::sync::Arc;
-use pi_rust_outline::dependencies::{FileReferences, ReferenceKind};
-use pi_rust_outline::source::{FileVersion, SourceText};
-use pi_rust_outline::syntax::{ParsedFile, RustEdition};
+fn main() -> Result<(), pi_rust_outline::source::SourceInputError> {
+    use pi_rust_outline::dependencies::{FileReferences, ReferenceKind};
+    use pi_rust_outline::source::{FileVersion, SourceText};
+    use pi_rust_outline::syntax::{ParsedFile, RustEdition};
+    use std::sync::Arc;
 
-let text = b"pub use external_pkg::Item as LocalName;";
-let source = Arc::new(SourceText::from_bytes(
-    FileVersion { file_id: 7, revision: 1 },
-    text.to_vec(),
-    1024,
-)?);
-let parsed = ParsedFile::parse(source, RustEdition::Rust2021);
-let references = FileReferences::from_syntax(&parsed);
-let entry = references.references().next().unwrap();
-assert_eq!(entry.kind(), ReferenceKind::Use { reexport: true, glob: false });
-assert_eq!(references.source().slice(entry.head().unwrap()), Some("external_pkg"));
-assert_eq!(references.source().slice(entry.alias().unwrap()), Some("LocalName"));
-assert_eq!(entry.syntax(&parsed).unwrap().kind_name(), "USE_TREE");
-# }
-# Ok::<(), pi_rust_outline::source::SourceInputError>(())
+    let text = b"pub use external_pkg::Item as LocalName;";
+    let source = Arc::new(SourceText::from_bytes(
+        FileVersion { file_id: 7, revision: 1 }, text.to_vec(), 1024,
+    )?);
+    let parsed = ParsedFile::parse(source, RustEdition::Rust2021);
+    let references = FileReferences::from_syntax(&parsed);
+    let entry = references.references().next().unwrap();
+    assert_eq!(entry.kind(), ReferenceKind::Use { reexport: true, glob: false });
+    assert_eq!(references.source().slice(entry.head().unwrap()), Some("external_pkg"));
+    assert_eq!(references.source().slice(entry.alias().unwrap()), Some("LocalName"));
+    assert_eq!(entry.syntax(&parsed).unwrap().kind_name(), "USE_TREE");
+    Ok(())
+}
+# #[cfg(not(feature = "syntax"))]
+# fn main() {}
 ```
 
 针对 `ModuleTree` 调用 `CrateDependencies::capture` 可补充 Cargo 声明、宿主确认的绑定、检查范围和生成源码（generated source）。用于捕获的索引要从当前目录捕获中最近成功发布的同一份 Rust 原文和相同 Rust 版本（edition）建立。提交绑定时使用当前树的模块实例，以及交给捕获的同一 `FileReferences` 对象中的引用。给生成片段提交绑定时还要传入对应的原调用。`references` 读取模块自己的源码引用，`external_crates` 及 `references_to` 查询实际确认的外部库。某个宏或属性尚未提供生成资料时，`expansion` 会返回 `Ok(None)`。若需索引生成的表达式，可用 `FileReferences::from_fragment` 保留其在原生成文件中的位置。
 
-确认关系只适用于当前树中已激活且解析完成的模块实例（module instance）。查询传入其他树、未能使用的模块或不属于该模块的引用时，返回相应的 `DependencyError`。合格的引用尚无绑定时，`binding` 返回 `Ok(None)`。捕获结果借用树、声明、索引和证据中的原文。用下例传入宿主已经确认的结果。
+确认关系只适用于当前树中已激活且解析完成的模块实例（module instance）。查询传入其他树、未能使用的模块或不属于该模块的引用时，返回相应的 `DependencyError`。合格的引用尚无绑定时，`binding` 返回 `Ok(None)`。捕获结果借用树、声明、索引和证据中的原文。可把同一树的证据交给 `TextDiagram::modules` 或 `ArchiveInput::Modules`，随逻辑模块显示或保存已确认的外部库。
 
 ```rust
 # #[cfg(feature = "syntax")]
-# {
-use pi_rust_outline::dependencies::{
-    CrateDependencies, DependencyError, DependencyEvidence, DependencyFacts, ExternalCrate,
-    ReferenceBinding, SourceReference,
-};
-use pi_rust_outline::module_tree::ModuleNode;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use pi_rust_outline::dependencies::{
+        CargoDependency, CrateDependencies, DependencyEvidence, DependencyFacts, DependencyKind,
+        ExternalCrate, FileReferences, ReferenceBinding,
+    };
+    use pi_rust_outline::inventory::{FileInventory, InventoryEntry, VirtualPath};
+    use pi_rust_outline::module_tree::{BuildContext, ModuleBudget, ModuleSources, ModuleTree};
+    use pi_rust_outline::source::FileVersion;
+    use pi_rust_outline::submission::SourceSession;
+    use pi_rust_outline::syntax::RustEdition;
+    use std::{num::NonZeroU32, sync::Arc};
 
-fn count_confirmed<'a>(
-    tree: &'a pi_rust_outline::module_tree::ModuleTree<'a>,
-    module: ModuleNode<'a>,
-    reference: SourceReference<'a>,
-    package_id: &'a str,
-) -> Result<usize, DependencyError> {
+    let root = VirtualPath::new(0, "src/lib.rs")?;
+    let inventory = Arc::new(FileInventory::new(
+        [InventoryEntry::File { path: root.clone(), file_id: 1, rust: None }],
+        [],
+    )?);
+    let mut session = SourceSession::new(Arc::clone(&inventory), 1024);
+    session.submit(
+        FileVersion { file_id: 1, revision: 0 },
+        b"pub use external_pkg::Item;".to_vec(),
+    )?;
+    let sources = ModuleSources::capture(&inventory, &session, [])?;
+    let tree = ModuleTree::build(
+        &sources,
+        BuildContext {
+            crate_instance_id: 1,
+            root: &root,
+            edition: RustEdition::Rust2021,
+            target_triple: "x86_64-unknown-linux-gnu",
+            compilation_mode: "library",
+            cfg_source: "调用方输入",
+            cfg_complete: true,
+            cfg: &[],
+            path_mappings: &[],
+        },
+        ModuleBudget { files: 8, nodes: NonZeroU32::new(32).unwrap(), candidates: 16 },
+    )?;
+    let module = tree.root();
+    let definition = module.definition().expect("库根源码已发布");
+    let references = FileReferences::from_outline(definition.outline);
+    let reference = references.references().next().expect("重导出引用");
+    let package_id = "external_pkg 0.1.0";
     let external = ExternalCrate::Package(package_id);
+    let declarations = [CargoDependency {
+        package: "external_pkg",
+        alias: "external_pkg",
+        package_id: Some(package_id),
+        target: None,
+        source: None,
+        kind: DependencyKind::Normal,
+    }];
+
+    // 调用方从编译记录确认这条引用的实际绑定。
     let bindings = [DependencyEvidence {
         module,
         reference,
@@ -477,112 +587,224 @@ fn count_confirmed<'a>(
         binding: ReferenceBinding::External(external),
         origin: "宿主编译记录",
     }];
-    let deps = CrateDependencies::capture(tree, &[], [reference.file()], DependencyFacts {
+    let deps = CrateDependencies::capture(&tree, &declarations, [&references], DependencyFacts {
         bindings: &bindings,
         ..DependencyFacts::default()
     })?;
-    let count = deps.references_to(module, external)?.count();
-    Ok(count)
+    assert_eq!(deps.declarations()[0].package_id, Some(package_id));
+    assert_eq!(deps.references_to(module, external)?.count(), 1);
+    Ok(())
 }
-# let _ = count_confirmed;
-# }
+# #[cfg(not(feature = "syntax"))]
+# fn main() {}
 ```
 
 ## 读取快照（snapshot）和分页（pagination）
 
-使用 `views::ViewSnapshot::capture` 保留当前目录和文件状态。可为所需文件请求具体语法树（CST）、单文件大纲（file outline）或二者。把前一次快照作为可选参数传入时，同一原文和同一 Rust 版本（edition）的视图可以共享。未保留的目标文件可传字节上限按需读取。用 `details` 从大纲条目取得同源语法节点。
+使用 `views::ViewSnapshot::capture` 保留当前目录和文件状态。可为所需文件请求具体语法树（CST）、单文件大纲（file outline）或二者。`CacheBudget` 限制保留的文件与 Rust 版本（edition）组合数及总原文字节。传入前一次快照（snapshot）时，同一原文对象和同一 Rust 版本的视图可以共享。未保留的视图可传字节上限按需重建，用 `details` 从大纲条目取得同源语法节点。在取得语法元素（syntax element）及其遍历（traversal）的线程读取它们。
 
-`views::syntax_walk` 从所选语法元素开始按先序（preorder）读取，可直接遍历，或交给 `Pages` 限制每页条数。大纲的迭代器（iterator）也可交给 `Pages`。调用方可在同步停止回调（callback）返回 `true` 后保留已返回的内容。满页可能恰好到末尾，再读取一页即可确认完成。
+`views::syntax_walk` 从所选语法元素开始按先序（preorder）读取，可直接遍历，或交给 `Pages` 限制每页条数。大纲的迭代器（iterator）也可交给 `Pages`。同步停止回调（callback）返回 `true` 时，本页以 `Cancelled` 返回并保留已取得的内容。可继续请求下一页。满页可能恰好到末尾，再读取一页即可确认 `Complete`。
 
 ```rust
 # #[cfg(feature = "syntax")]
-# {
-use std::num::NonZeroUsize;
-use pi_rust_outline::syntax::ParsedFile;
-use pi_rust_outline::views::{syntax_walk, Pages};
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use pi_rust_outline::inventory::{FileInventory, InventoryEntry, VirtualPath};
+    use pi_rust_outline::source::FileVersion;
+    use pi_rust_outline::submission::SourceSession;
+    use pi_rust_outline::syntax::RustEdition;
+    use pi_rust_outline::views::{
+        syntax_walk, CacheBudget, PageStatus, Pages, RetainedViews, ViewRequest, ViewSnapshot,
+    };
+    use std::{num::NonZeroUsize, sync::Arc};
 
-fn read_first_page(file: &ParsedFile) -> usize {
+    let version = FileVersion { file_id: 1, revision: 0 };
+    let edition = RustEdition::Rust2021;
+    let inventory = Arc::new(FileInventory::new(
+        [InventoryEntry::File {
+            path: VirtualPath::new(0, "src/lib.rs")?,
+            file_id: version.file_id,
+            rust: None,
+        }],
+        [],
+    )?);
+    let mut session = SourceSession::new(Arc::clone(&inventory), 1024);
+    session.submit(version, b"fn run() {}".to_vec())?;
+    let snapshot = ViewSnapshot::capture(
+        1, &inventory, &session, None,
+        &[ViewRequest { file_id: version.file_id, edition, views: RetainedViews::Both }],
+        CacheBudget { files: 1, source_bytes: 1024 },
+    )?;
+    let file = snapshot.syntax(version.file_id, edition, 1024)?;
+    let outline = snapshot.outline(version.file_id, edition, 1024)?;
+    assert_eq!(outline.roots().count(), 1);
+
     let mut pages = Pages::new(syntax_walk(file.root()));
-    pages.next_page(NonZeroUsize::new(16).unwrap(), None).items.len()
+    let limit = NonZeroUsize::new(2).unwrap();
+    let first = pages.next_page(limit, None);
+    assert_eq!(first.status, PageStatus::Full);
+    assert_eq!(first.items[0].0, 0); // 所选根的相对深度。
+    assert_eq!(first.items[1].0, 1);
+    let stopped = pages.next_page(limit, Some(&mut || true));
+    assert_eq!(stopped.status, PageStatus::Cancelled);
+    assert!(stopped.items.is_empty());
+    assert!(!pages.next_page(limit, None).items.is_empty());
+    Ok(())
 }
-# let _ = read_first_page;
-# }
+# #[cfg(not(feature = "syntax"))]
+# fn main() {}
 ```
 
-## 比较两个版本（diff）
+## 跨版本比较（diff）
 
-在 `diff::DiffInput` 中指定两端的快照（snapshot）标识和选区。用 `SyntaxDiff::compare` 比较具体语法树（CST）或词元（token），用 `OutlineDiff::compare` 比较文件、条目或实际构建中的逻辑模块。大纲默认跳过普通注释和函数体，语法比较默认保留原词元。两种差异均可读取原文、原始位置、诊断及完成状态。以 `TextPatch::between` 取得可重放的 UTF-8 编辑。
+在 `diff::DiffInput` 中指定两端的快照（snapshot）标识和选区。用 `SyntaxDiff::compare` 比较具体语法树（CST）或词元（token），用 `OutlineDiff::compare` 比较文件、条目或实际构建中的逻辑模块。语法比较默认包含空白与注释，大纲比较默认关注声明。用 `status` 区分完整、部分和受预算（budget）限制的结果，已确认的变化仍可读取。以 `TextPatch::between` 取得可重放的 UTF-8 编辑，`apply` 要求创建补丁时的同一个旧原文对象及输出字节上限。
 
 ```rust
 # #[cfg(feature = "syntax")]
-# {
-use pi_rust_outline::diff::{DiffInput, DiffOptions, SyntaxDiff, TextPatch};
-use pi_rust_outline::syntax::ParsedFile;
+fn main() {
+    use pi_rust_outline::diff::{DiffInput, DiffOptions, OutlineDiff, OutlineSelection, SyntaxDiff, TextPatch};
+    use pi_rust_outline::outline::FileOutline;
+    use pi_rust_outline::source::{FileVersion, SourceText};
+    use pi_rust_outline::syntax::{ParsedFile, RustEdition};
+    use std::sync::Arc;
 
-fn changed(before: &ParsedFile, after: &ParsedFile) -> usize {
-    let result = SyntaxDiff::compare(
+    let parse = |revision, text: &str| {
+        let version = FileVersion { file_id: 1, revision };
+        let source = SourceText::from_bytes(version, text.as_bytes().to_vec(), 1024).unwrap();
+        ParsedFile::parse(Arc::new(source), RustEdition::Rust2021)
+    };
+    let before = parse(0, "fn answer() -> i32 { 41 }");
+    let after = parse(1, "fn answer() -> i32 { 42 }");
+    let syntax = SyntaxDiff::compare(
         DiffInput { snapshot: 1, view: before.root() },
         DiffInput { snapshot: 2, view: after.root() },
         DiffOptions::default(),
     );
+    let before_outline = FileOutline::from_parsed(&before);
+    let after_outline = FileOutline::from_parsed(&after);
+    let outline = OutlineDiff::compare(
+        DiffInput { snapshot: 1, view: OutlineSelection::File(&before_outline) },
+        DiffInput { snapshot: 2, view: OutlineSelection::File(&after_outline) },
+        DiffOptions::default(),
+        &[],
+    ).unwrap();
+    // 函数主体发生变化，函数声明保持一致。
+    assert!(!syntax.changes().is_empty());
+    assert!(outline.changes().is_empty());
     let patch = TextPatch::between(before.source(), after.source());
-    assert_eq!(patch.apply(before.source(), u32::MAX).unwrap(), after.source().text());
-    result.changes().len()
+    assert_eq!(patch.apply(before.source(), 1024).unwrap(), after.source().text());
 }
-# let _ = changed;
-# }
+# #[cfg(not(feature = "syntax"))]
+# fn main() {}
 ```
 
 ## 输出字符图（text diagram）
 
-打开 `syntax` 后，用实际语法元素、文件大纲、目录条目或逻辑模块作为起点。每次可以组合多个选区并选择 ASCII 或 UTF-8 以及详细程度。默认仅显示主要结构。选择完整模式可读取词元、签名和诊断。每行以 LF 结束。用 `limit()` 区分完整结果和已经达到限制的结果。
+打开 `syntax` 后，用 `DiagramRoot::Node` 选取单个元素，用 `DiagramRoot::Subtree` 选取子树。可按顺序组合不相邻的选区。`TextDiagram::file_outline` 输出完整单文件大纲（file outline），`directory` 按所选 Rust 版本（edition）显示目录条目与已捕获声明，`modules` 可显示选定的逻辑模块及同树的外部库依赖（external crate dependency）证据。
+
+用 `DiagramDetail::Structure` 显示主要结构，`Positions` 增加原始字节位置，`Full` 增加适用的词元（token）、签名（signature）或诊断（diagnostic）。每次可选择 ASCII 或 UTF-8，并限制深度、元素、行数及输出字节。结果按完整行返回，每行以 LF 结束。用 `limit()` 读取限制原因。
 
 ```rust
-# fn main() {
 # #[cfg(feature = "syntax")]
-# {
-use pi_rust_outline::diagram::{DiagramOptions, DiagramRoot, DiagramStyle, TextDiagram};
-use pi_rust_outline::source::{FileVersion, SourceText};
-use pi_rust_outline::syntax::{ParsedFile, RustEdition};
-use std::sync::Arc;
+fn main() {
+    use pi_rust_outline::diagram::{DiagramDetail, DiagramOptions, DiagramRoot, DiagramStyle, TextDiagram};
+    use pi_rust_outline::outline::FileOutline;
+    use pi_rust_outline::source::{FileVersion, SourceText};
+    use pi_rust_outline::syntax::{ParsedFile, RustEdition};
+    use std::sync::Arc;
 
-let bytes = b"mod cache { pub fn clear() {} }".to_vec();
-let source = SourceText::from_bytes(FileVersion { file_id: 1, revision: 0 }, bytes, 1024).unwrap();
-let parsed = ParsedFile::parse(Arc::new(source), RustEdition::Rust2021);
-let diagram = TextDiagram::syntax(
-    [DiagramRoot::Subtree(parsed.root())],
-    DiagramOptions { style: DiagramStyle::Ascii, ..DiagramOptions::default() },
-);
-assert!(diagram.text().contains("MODULE"));
-assert_eq!(diagram.limit(), None);
-# }
-# }
+    let bytes = b"mod cache { pub fn clear() {} } fn setup() {}".to_vec();
+    let source = SourceText::from_bytes(FileVersion { file_id: 1, revision: 0 }, bytes, 1024).unwrap();
+    let parsed = ParsedFile::parse(Arc::new(source), RustEdition::Rust2021);
+    let root = parsed.root();
+    let module = root.children().find(|node| node.kind_name() == "MODULE").unwrap();
+    let diagram = TextDiagram::syntax(
+        [DiagramRoot::Subtree(module)],
+        DiagramOptions { style: DiagramStyle::Ascii, ..DiagramOptions::default() },
+    );
+    assert!(diagram.text().contains("MODULE"));
+    assert_eq!(diagram.limit(), None);
+
+    let outline = FileOutline::from_parsed(&parsed);
+    let module = outline.roots().next().unwrap();
+    let row = TextDiagram::outline(
+        [DiagramRoot::Node(module)],
+        DiagramOptions { detail: DiagramDetail::Positions, ..DiagramOptions::default() },
+    );
+    assert!(row.text().contains("cache"));
+    assert_eq!(row.text().lines().count(), 1);
+}
+# #[cfg(not(feature = "syntax"))]
+# fn main() {}
 ```
 
-## 保存与读取档案（archive）
+## 保存与读取便携档案（archive）
 
-启用 `syntax` 后，`serialization::Serializer` 可以保存语法树、大纲、各自的比较结果和结构化注释提取。构造时传入一个共享的编解码器（codec）。启用 `json` 可用 `JsonCodec` 读写 UTF-8 JSON。原位置以 UTF-8 字节表示，64 位标识和修订号采用十进制字符串。调用 `Archive::bind_syntax` 或 `Archive::bind_outline` 时传入实际视图和同源的注释索引（comment index），再用 `owner` 定位归属。无归属时得到 `Ok(None)`，已有归属而缺少大纲条目时得到 `ArchiveError::Projection`。
+启用 `syntax` 后，`Serializer::capture` 从 `ArchiveInput` 选择语法树、大纲、各自的比较结果或注释提取（comment extraction），得到可独立持有的档案（archive）。启用 `json` 后可用 `Serializer::new(Arc::new(JsonCodec), limits)` 读写 UTF-8 JSON。原位置以 UTF-8 字节表示，64 位标识和修订号采用十进制字符串。
+
+可实现线程安全的 `Codec`，将同一 `Arc<C>` 传给 `Serializer::new`。克隆（clone）持有器（serializer）仍共享实际编解码器（codec），两种操作可能被并发调用。`encode` 将已校验的档案写给有上限的写入器（writer），`decode` 返回档案供本库核验。`ArchiveLimits` 约束编码输入与输出字节、档案条目和包含原文的独立文本总字节。自定义实现负责自身的解码分配，`CodecError` 区分档案校验与编解码错误。
+
+回读注释档案后，用 `Archive::bind_syntax` 或 `Archive::bind_outline` 传入文件表下标、实际视图及其同源注释索引（comment index）。再用 `owner` 按记录下标定位原归属。无归属时得到 `Ok(None)`，已有归属但没有对应大纲条目时得到 `ArchiveError::Projection`。
 
 ```rust
-# fn main() {
 # #[cfg(feature = "json")]
-# {
-use pi_rust_outline::serialization::{
-    ArchiveInput, ArchiveKind, ArchiveLimits, JsonCodec, Serializer,
-};
-use pi_rust_outline::source::{FileVersion, SourceText};
-use pi_rust_outline::syntax::{ParsedFile, RustEdition};
-use std::sync::Arc;
+fn main() {
+    use pi_rust_outline::{
+        comments::{parse_views, CommentOptions},
+        outline::OutlineName,
+        serialization::{
+            Archive, ArchiveInput, ArchiveKind, ArchiveLimits, Codec, JsonCodec, RecordKind, Serializer,
+        },
+        source::{FileVersion, SourceText},
+        syntax::RustEdition,
+    };
+    use std::{
+        io,
+        sync::{atomic::{AtomicUsize, Ordering}, Arc},
+    };
 
-let source = SourceText::from_bytes(
-    FileVersion { file_id: u64::MAX, revision: 1 }, b"pub fn run() {}".to_vec(), 1024,
-).unwrap();
-let parsed = ParsedFile::parse(Arc::new(source), RustEdition::Rust2021);
-let serializer = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
-let archive = serializer.capture(ArchiveInput::Syntax(parsed.root())).unwrap();
-let bytes = serializer.encode(&archive).unwrap();
-let decoded = serializer.decode(&bytes, Some(ArchiveKind::Syntax)).unwrap();
-assert_eq!(decoded.files[0].file_id, u64::MAX.to_string());
-# }
-# }
+    // 以默认 JSON 编解码器（default JSON codec）演示如何注入可跨线程共享的实例。
+    struct CountingJson(AtomicUsize);
+    impl Codec for CountingJson {
+        type Error = <JsonCodec as Codec>::Error;
+
+        fn encode(&self, archive: &Archive, output: &mut dyn io::Write) -> Result<(), Self::Error> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            JsonCodec.encode(archive, output)
+        }
+
+        fn decode(&self, input: &[u8]) -> Result<Archive, Self::Error> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            JsonCodec.decode(input)
+        }
+    }
+
+    let source = SourceText::from_bytes(
+        FileVersion { file_id: u64::MAX, revision: 1 },
+        "//@to_design: 先检查输入\npub fn run() {}\n".as_bytes().to_vec(),
+        1024,
+    ).unwrap();
+    let (parsed, outline, extraction) = parse_views(
+        Arc::new(source), RustEdition::Rust2021, CommentOptions::default(), None,
+    );
+    let codec = Arc::new(CountingJson(AtomicUsize::new(0)));
+    let serializer = Serializer::new(Arc::clone(&codec), ArchiveLimits::default());
+    let archive = serializer.capture(ArchiveInput::CommentExtraction(&extraction)).unwrap();
+    let bytes = serializer.encode(&archive).unwrap();
+    let decoded = serializer.clone().decode(&bytes, Some(ArchiveKind::CommentExtraction)).unwrap();
+    assert_eq!(decoded.files[0].file_id, u64::MAX.to_string());
+    assert_eq!(codec.0.load(Ordering::Relaxed), 2);
+
+    let index = extraction.index();
+    let item = decoded.records.iter().position(|row| row.kind == RecordKind::Extracted).unwrap();
+    let item = u32::try_from(item).unwrap();
+    let syntax = decoded.bind_syntax(0, &parsed, index).unwrap();
+    let projected = decoded.bind_outline(0, &outline, index).unwrap();
+    assert_eq!(syntax.owner(item).unwrap().unwrap().kind_name(), "FN");
+    assert!(matches!(
+        projected.owner(item).unwrap().unwrap().name(),
+        OutlineName::Named { text: "run", .. }
+    ));
+}
+# #[cfg(not(feature = "json"))]
+# fn main() {}
 ```
