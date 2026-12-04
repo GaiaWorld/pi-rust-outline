@@ -12,6 +12,16 @@ use crate::outline::{FileOutline, OutlineNode};
 use crate::source::{SourceSpan, SourceText};
 use crate::syntax::{ParseKey, ParsedFile, RustEdition, SyntaxElement, SyntaxLocation};
 
+// 内部设计（internal design）。索引共享一份有效原文，词元按源码位置递增。
+// CommentRecord 保存完整词元、正文、词法父项及可判定的归属。源文件及其 Rust
+// 版本固定。归属用确切范围、深度和种类区分同范围节点。仅相同解析键和原文对象
+// 可用于跨视图查询，原树只在建索引或定位时短期借用。
+// 原分组由相邻、同属并且方向相同的文档词元组成，普通词元各自成组。选择先核对
+// 来源并裁剪原组，再逐组核对 Rust 规则。有效组执行启用的内置规则和同步回调。
+// 在返回后校验片段与诊断所属范围，先检查记录量，再检查输出字节。整组一起
+// 提交，失败、超预算或取消不提交当组内容。各状态保留首个相应原因和原文位置。
+// 报告共享注释索引，另外保存独立文本、片段位置和归属索引。返回后读取不触发回调。
+
 // @trace 1
 /// 注释种类（comment kind），区分形状及 Rust 文档注释（doc comment）方向。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,7 +61,7 @@ pub enum CommentIssue {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum CommentOwnership {
-    /// Rust 文档注释（doc comment）的实际属性目标。
+    /// Rust 文档位置可确定的属性目标。词元本身是否有效由 `issue` 另行说明。
     RustDoc,
     /// 普通注释的具体语法树（CST）直接父项。
     Lexical,
@@ -152,7 +162,8 @@ pub struct CommentOptions {
     pub max_groups: usize,
     /// 允许保存的提取记录与自定义诊断总数。
     pub max_records: usize,
-    /// 允许保存的正文、消息、类别、字段及位置开销。每个位置计入 24 字节。
+    /// 输出字节上限，UTF-8 正文（含拼接的 LF）、错误消息、自定义类别及字段按实际
+    /// 字节计算。每个保存的组、问题、诊断、标记、正文或原词元位置计入 24 字节。
     pub max_output_bytes: usize,
 }
 
@@ -175,6 +186,8 @@ pub type CommentCallback<'a> = dyn FnMut(CommentGroup<'_>) -> Result<CommentResp
 pub enum CommentResponse {
     /// 此组不使用当前自定义规则。
     NotApplicable,
+    /// 请求在此组提交前停止。已经提交的组保留。
+    Stop,
     /// 此组使用当前规则。无诊断（diagnostic）表示通过。
     Applied {
         /// 由调用方选中的内容。所有位置均须位于本组词元的正文。
@@ -217,7 +230,9 @@ pub enum CommentStatus {
     Violations,
     /// 首条不合格注释及 Rust 原因，这组的回调未运行。
     Skipped {
+        /// 首条无法满足 Rust 约束的完整词元位置。
         span: SourceSpan,
+        /// 跳过这组的具体原因。
         issue: CommentIssue,
     },
     /// 回调正常返回错误消息。这组内容未提交。
@@ -249,6 +264,8 @@ pub enum CommentLimit {
     Records(SourceSpan),
     /// 保存此组会超过字节上限。
     Bytes(SourceSpan),
+    /// 当前组的回调请求在提交前停止。
+    Cancelled(SourceSpan),
 }
 
 // @trace 3
@@ -382,9 +399,12 @@ impl CommentIndex {
 
     /// 同步提取及验证所选注释，保留已经提交的组及提前停止的原因。
     ///
+    /// 只检查选中的成员，保留原有分组边界。只选择部分成员时，回调和内置规则
+    /// 看到的是该组选中部分。
     /// 调用方的记录和诊断必须引用本组的正文。一组的回调报告错误、提交位置
     /// 无效或结果超过预算（budget）时，该组的提取及诊断不会提交。显式回调错误
-    /// 及无效位置完成本次分组的状态记录。预算在调用前检查分组量、返回后检查输出量。
+    /// 及无效位置完成本次分组的状态记录。调用前检查分组量，返回后先检查条数再检查字节。
+    /// 合法的空选区返回空报告，来源不匹配或区间无效返回定位错误。
     pub fn extract(
         self: &Arc<Self>,
         selection: CommentSelection<'_>,
@@ -521,7 +541,7 @@ impl CommentExtraction {
         &self.runs
     }
 
-    /// 返回第一个因预算（budget）无法开始或提交的分组位置。
+    /// 返回第一个因预算（budget）或取消（cancellation）无法提交的分组位置。
     pub fn limit_reached(&self) -> Option<CommentLimit> {
         self.limit
     }

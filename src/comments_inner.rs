@@ -46,39 +46,38 @@ impl CommentIndex {
         todo!("按原文和版本重新解析并建立索引")
     }
 
-    fn comments_inner(&self) -> impl ExactSizeIterator<Item = Comment<'_>> + '_ {
-        (0..self.comments.len()).map(|_| todo!("借用一条原注释"))
+    fn comments_inner(&self) -> std::iter::Empty<Comment<'_>> {
+        todo!("借用一条原注释")
     }
 
     fn comments_in_inner(
         &self,
         _range: SourceSpan,
-    ) -> Result<impl Iterator<Item = Comment<'_>> + '_, CommentLookupError> {
-        Ok(std::iter::once_with(|| {
-            todo!("在已验证的半开范围内迭代词元")
-        }))
+    ) -> Result<std::iter::Empty<Comment<'_>>, CommentLookupError> {
+        todo!("在已验证的半开范围内迭代词元")
     }
 
-    fn groups_inner(&self) -> impl ExactSizeIterator<Item = CommentGroup<'_>> + '_ {
-        self.groups.iter().map(|_| todo!("借用一个已有分组"))
+    fn groups_inner(&self) -> std::iter::Empty<CommentGroup<'_>> {
+        let _ = &self.groups;
+        todo!("借用一个已有分组")
     }
 
     fn for_syntax_inner(
         &self,
         element: &SyntaxElement<'_>,
-    ) -> Result<impl Iterator<Item = Comment<'_>> + '_, CommentLookupError> {
+    ) -> Result<std::iter::Empty<Comment<'_>>, CommentLookupError> {
         let _ = (element.parsed(), &self.owners);
         let _ = SyntaxElement::location;
         let _ = SyntaxLocation::key;
-        Ok(std::iter::once_with(|| todo!("查询同源语法节点的确切归属")))
+        todo!("查询同源语法节点的确切归属")
     }
 
     fn for_outline_inner(
         &self,
         node: &OutlineNode<'_>,
-    ) -> Result<impl Iterator<Item = Comment<'_>> + '_, CommentLookupError> {
+    ) -> Result<std::iter::Empty<Comment<'_>>, CommentLookupError> {
         let _ = (OutlineNode::file, OutlineNode::location, node);
-        Ok(std::iter::once_with(|| todo!("查询同源大纲条目的确切归属")))
+        todo!("查询同源大纲条目的确切归属")
     }
 
     fn extract_inner(
@@ -139,9 +138,9 @@ impl CommentOwner<'_> {
 }
 
 impl<'a> CommentGroup<'a> {
-    fn comments_inner(&self) -> impl ExactSizeIterator<Item = Comment<'a>> + 'a {
-        let _ = self.index;
-        (self.start..self.end).map(|_| todo!("逐条借用分组内原注释"))
+    fn comments_inner(&self) -> std::iter::Empty<Comment<'a>> {
+        let _ = (self.index, self.start, self.end);
+        todo!("逐条借用分组内原注释")
     }
 
     fn owner_inner(&self) -> Option<CommentOwner<'a>> {
@@ -150,32 +149,30 @@ impl<'a> CommentGroup<'a> {
 }
 
 impl CommentExtraction {
-    fn records_inner(&self) -> impl ExactSizeIterator<Item = ExtractedComment<'_>> + '_ {
-        (0..self.records.len()).map(|_| todo!("按源码次序借用提取记录"))
+    fn records_inner(&self) -> std::iter::Empty<ExtractedComment<'_>> {
+        todo!("按源码次序借用提取记录")
     }
 
     fn for_syntax_inner(
         &self,
         _element: &SyntaxElement<'_>,
-    ) -> Result<impl Iterator<Item = ExtractedComment<'_>> + '_, CommentLookupError> {
+    ) -> Result<std::iter::Empty<ExtractedComment<'_>>, CommentLookupError> {
         let _ = &self.owners;
-        Ok(std::iter::once_with(|| todo!("查语法节点索引中的提取记录")))
+        todo!("查语法节点索引中的提取记录")
     }
 
     fn for_outline_inner(
         &self,
         _node: &OutlineNode<'_>,
-    ) -> Result<impl Iterator<Item = ExtractedComment<'_>> + '_, CommentLookupError> {
-        Ok(std::iter::once_with(|| todo!("查大纲条目索引中的提取记录")))
+    ) -> Result<std::iter::Empty<ExtractedComment<'_>>, CommentLookupError> {
+        todo!("查大纲条目索引中的提取记录")
     }
 }
 
 impl<'a> ExtractedComment<'a> {
-    fn comments_inner(&self) -> impl ExactSizeIterator<Item = Comment<'a>> + 'a {
-        self.record()
-            .comments
-            .iter()
-            .map(|_| todo!("借用准确的源注释词元"))
+    fn comments_inner(&self) -> std::iter::Empty<Comment<'a>> {
+        let _ = &self.record().comments;
+        todo!("借用准确的源注释词元")
     }
 
     fn owner_inner(&self) -> Option<CommentOwner<'a>> {
