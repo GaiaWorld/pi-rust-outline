@@ -18,7 +18,7 @@ fn path(root_id: u64, relative: &str) -> VirtualPath {
     VirtualPath::new(root_id, relative).expect("测试路径合法")
 }
 
-/// 已知身份的文件清单条目（inventory entry），可显式覆盖按后缀推定的类别。
+/// 为文件构造有已知身份的清单条目（inventory entry），可显式覆盖按后缀推定的类别。
 fn file(root_id: u64, relative: &str, file_id: u64, rust: Option<bool>) -> InventoryEntry {
     InventoryEntry::File {
         path: path(root_id, relative),
@@ -349,7 +349,7 @@ fn test_selects_original_outline_by_file_and_edition() {
 
 // @trace 5
 /// `capture` 比较文件清单（inventory）对象，拒绝内容相等的另一份清单。
-/// 成功对照验证能够观察到调用方的两处迭代操作。
+/// 成功对照验证能够观察到调用方的两处迭代（iteration）操作。
 #[test]
 fn test_checks_inventory_before_starting_outline_input() {
     /// 观察输入被转换为迭代器（iterator）的次数。
