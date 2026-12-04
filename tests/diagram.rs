@@ -215,7 +215,7 @@ fn test_directory_and_module_diagrams_keep_real_paths_and_dependency_identity() 
                 file_id: 1,
                 revision: 1,
             },
-            b"pub mod codec; pub mod missing;".to_vec(),
+            b"fn leading() {} pub mod codec; fn center() {} pub mod missing;".to_vec(),
         )
         .unwrap();
     let codec = session
@@ -303,6 +303,9 @@ fn test_directory_and_module_diagrams_keep_real_paths_and_dependency_identity() 
     assert!(graph.text().contains("Missing"));
     assert!(graph.text().contains("pkg-id"));
     assert!(graph.text().contains("pub mod codec"));
+    let order = ["fn leading", "mod codec", "fn center", "mod missing"]
+        .map(|label| graph.text().find(label).unwrap());
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]));
     assert!(graph
         .text()
         .lines()

@@ -184,12 +184,26 @@ fn module_items<'a>(module: ModuleNode<'a>, context: ViewContext<'a>) -> Items<'
         .into_iter()
         .flatten()
         .map(Item::External);
-    Box::new(
-        declarations
-            .chain(modules)
-            .chain(external)
-            .chain(diagnostics),
-    )
+    // 每路最多挂起一项以判断原声明顺序。挂起项的子项和原文仍按需读取。
+    let mut declarations = declarations.peekable();
+    let mut modules = modules.peekable();
+    let children = std::iter::from_fn(move || match (declarations.peek(), modules.peek()) {
+        (Some(Item::Outline { node, .. }), Some(Item::Module(module))) => {
+            let at = node.span().map_or(u32::MAX, |span| span.start_byte());
+            let module_at = module
+                .declaration()
+                .and_then(|node| node.span())
+                .map_or(u32::MAX, |span| span.start_byte());
+            if at <= module_at {
+                declarations.next()
+            } else {
+                modules.next()
+            }
+        }
+        (Some(_), _) => declarations.next(),
+        _ => modules.next(),
+    });
+    Box::new(children.chain(external).chain(diagnostics))
 }
 
 struct Line<'a> {
