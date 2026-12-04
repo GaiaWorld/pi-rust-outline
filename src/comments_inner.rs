@@ -240,6 +240,13 @@ impl CommentIndex {
 }
 
 impl<'a> Comment<'a> {
+    fn archive_group_inner(&self) -> usize {
+        // 原分组以连续且不相交的词元下标范围保存。定位成本与整个索引大小成对数关系。
+        self.index
+            .groups
+            .partition_point(|group| group.end <= self.position)
+    }
+
     fn raw_inner(&self) -> &'a str {
         self.index
             .source

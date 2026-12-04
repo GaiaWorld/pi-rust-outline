@@ -7,12 +7,14 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use pi_rust_outline::comments::{self, CommentIndex};
+use pi_rust_outline::comments::{self, CommentCapture, CommentIndex, CommentResponse};
 use pi_rust_outline::dependencies::{
     CrateDependencies, DependencyEvidence, DependencyFacts, ExternalCrate, FileReferences,
     ReferenceBinding,
 };
-use pi_rust_outline::diff::{DiffInput, DiffOptions, OutlineDiff, OutlineSelection, SyntaxDiff};
+use pi_rust_outline::diff::{
+    DiffInput, DiffOptions, ModuleSelection, OutlineDiff, OutlineSelection, SyntaxDiff,
+};
 use pi_rust_outline::inventory::{FileInventory, InventoryEntry, VirtualPath};
 use pi_rust_outline::module_tree::{
     BuildContext, CfgSetting, ModuleBudget, ModuleSources, ModuleTree,
@@ -510,6 +512,22 @@ fn test_directory_and_logical_archives_keep_path_resolution_and_dependencies() {
     );
     assert_eq!(field(file, "expected_bytes"), &ArchiveValue::Count(40));
     round_trip(&codec, &directory);
+    let notes = directory
+        .records
+        .iter()
+        .position(|row| row.type_name == "other_file")
+        .unwrap();
+    let run = directory
+        .records
+        .iter()
+        .position(|row| row.name.as_deref() == Some("run"))
+        .unwrap();
+    assert!(notes < run);
+    let mut misplaced = directory.clone();
+    misplaced.records[run].parent = Some(notes as u32);
+    assert!(
+        matches!(codec.encode(&misplaced), Err(CodecError::Archive(ArchiveError::Record(id))) if id == run as u32)
+    );
     let logical = codec
         .capture(ArchiveInput::Modules {
             tree: &tree,
@@ -688,4 +706,177 @@ fn test_native_concurrent_codec_calls_share_the_injected_instance() {
     });
     assert_eq!(codec.encodes.load(Ordering::Relaxed), 2);
     assert_eq!(codec.decodes.load(Ordering::Relaxed), 2);
+}
+
+// @trace 7
+/// 两端数值版本相同，也能读取真正报告无效属性（attribute）的那一侧原文。
+#[test]
+fn test_uncertain_module_attribute_retains_its_actual_side() {
+    let root = VirtualPath::new(8, "src/lib.rs").unwrap();
+    let inventory = Arc::new(
+        FileInventory::new(
+            [InventoryEntry::File {
+                path: root.clone(),
+                file_id: 1,
+                rust: None,
+            }],
+            [VirtualPath::new(8, "").unwrap()],
+        )
+        .unwrap(),
+    );
+    let version = FileVersion {
+        file_id: 1,
+        revision: BIG,
+    };
+    let mut old = SourceSession::new(Arc::clone(&inventory), 1024);
+    old.submit(version, b"mod blocked;\nfn kept() {}".to_vec())
+        .unwrap();
+    let mut new = SourceSession::new(Arc::clone(&inventory), 1024);
+    new.submit(version, b"#[path] mod blocked;\nfn kept() {}".to_vec())
+        .unwrap();
+    let old_sources = ModuleSources::capture(&inventory, &old, []).unwrap();
+    let new_sources = ModuleSources::capture(&inventory, &new, []).unwrap();
+    let ctx = BuildContext {
+        crate_instance_id: BIG,
+        root: &root,
+        edition: EDITION,
+        target_triple: "test",
+        compilation_mode: "library",
+        cfg_source: "test",
+        cfg_complete: true,
+        cfg: &[],
+        path_mappings: &[],
+    };
+    let budget = ModuleBudget {
+        files: 8,
+        nodes: NonZeroU32::new(8).unwrap(),
+        candidates: 16,
+    };
+    let before = ModuleTree::build(&old_sources, ctx, budget).unwrap();
+    let after = ModuleTree::build(&new_sources, ctx, budget).unwrap();
+    let view = |tree| {
+        OutlineSelection::Module(ModuleSelection {
+            tree,
+            target: "crate",
+            configuration: "default",
+            path: &[],
+            descendants: true,
+            dependencies: None,
+        })
+    };
+    let diff = OutlineDiff::compare(
+        DiffInput {
+            snapshot: 1,
+            view: view(&before),
+        },
+        DiffInput {
+            snapshot: 2,
+            view: view(&after),
+        },
+        DiffOptions::default(),
+        &[],
+    )
+    .unwrap();
+    let serializer = serializer();
+    let archive = round_trip(
+        &serializer,
+        &serializer
+            .capture(ArchiveInput::OutlineDiff(&diff))
+            .unwrap(),
+    );
+    assert!(archive
+        .records
+        .iter()
+        .any(|row| row.kind == RecordKind::Uncertain && row.type_name == "configuration"));
+    let actual = archive
+        .records
+        .iter()
+        .find(|row| {
+            row.kind == RecordKind::Subject
+                && row.name.as_deref() == Some("blocked")
+                && row
+                    .fields
+                    .iter()
+                    .any(|field| field.name == "resolution_span")
+        })
+        .unwrap();
+    assert_eq!(field(actual, "side"), &ArchiveValue::Text("after".into()));
+    let ArchiveValue::Span(at) = field(actual, "resolution_span") else {
+        panic!("保留属性的原始位置")
+    };
+    assert_eq!(archive.source_text(*at), Some("#[path]"));
+}
+
+// @trace 8
+/// 同一语法节点的两个实际注释组不可被当作一个提取组重新关联。
+#[test]
+fn test_rebound_extraction_checks_the_original_comment_group() {
+    for raw in [
+        "// alpha\n// beta\nfn target() {}",
+        "/// alpha\n\n/// beta\nfn target() {}",
+    ] {
+        let (parsed, outline, extraction) = comments::parse_views(
+            source(0, 0, raw),
+            EDITION,
+            Default::default(),
+            Some(&mut |group| {
+                let parts = group
+                    .comments()
+                    .map(|comment| comment.body_span())
+                    .collect();
+                Ok(CommentResponse::Applied {
+                    captures: vec![CommentCapture {
+                        category: "note".into(),
+                        parts,
+                        fields: Default::default(),
+                    }],
+                    diagnostics: Vec::new(),
+                })
+            }),
+        );
+        let codec = serializer();
+        let mut archive = codec
+            .capture(ArchiveInput::CommentExtraction(&extraction))
+            .unwrap();
+        let groups = archive
+            .records
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| (row.kind == RecordKind::Extracted).then_some(index))
+            .collect::<Vec<_>>();
+        assert_eq!(groups.len(), 2);
+        let first = groups[0];
+        let second = archive.records[groups[1]].clone();
+        assert_eq!(archive.records[first].owner, second.owner);
+        assert!(archive.records[first].owner.is_some());
+        for field in &mut archive.records[first].fields {
+            match (&mut field.value, &field.name[..]) {
+                (ArchiveValue::Spans(spans), "members" | "parts") => {
+                    let ArchiveValue::Spans(extra) = self::field(&second, &field.name) else {
+                        panic!("需要位置列表")
+                    };
+                    spans.extend_from_slice(extra);
+                }
+                (ArchiveValue::Text(text), "text") => {
+                    let ArchiveValue::Text(second) = self::field(&second, "text") else {
+                        panic!("需要正文")
+                    };
+                    text.push('\n');
+                    text.push_str(second);
+                }
+                _ => {}
+            }
+        }
+        let archive = round_trip(&codec, &archive);
+        let syntax = archive.bind_syntax(0, &parsed, extraction.index()).unwrap();
+        let outline = archive
+            .bind_outline(0, &outline, extraction.index())
+            .unwrap();
+        assert!(
+            matches!(syntax.owner(first as u32), Err(ArchiveError::Association(id)) if id == first as u32)
+        );
+        assert!(
+            matches!(outline.owner(first as u32), Err(ArchiveError::Association(id)) if id == first as u32)
+        );
+    }
 }

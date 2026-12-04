@@ -54,7 +54,9 @@ fn validate_archive(archive: &Archive, limits: ArchiveLimits) -> Result<(), Arch
 
     let mut scopes = Vec::<RecordScope>::new();
     let mut file_sides = vec![None; archive.files.len()];
-    let mut change_children = BTreeMap::<u32, u8>::new();
+    // 位标记（bit flags）按父记录的角色记录有数量约束的子项。
+    // 差异的两侧引用可早于相应文件记录，位置在第二遍用完整文件归属表核验。
+    let mut children = vec![0_u8; archive.records.len()];
     for (index, row) in archive.records.iter().enumerate() {
         let id = index as u32;
         let error = ArchiveError::Record(id);
@@ -123,7 +125,7 @@ fn validate_archive(archive: &Archive, limits: ArchiveLimits) -> Result<(), Arch
                 _ => return Err(error),
             };
             if parent.is_some_and(|parent| parent.kind == Change) {
-                let children = change_children.entry(row.parent.ok_or(error)?).or_default();
+                let children = &mut children[row.parent.ok_or(error)? as usize];
                 let bit = 1 << scope.side.ok_or(error)?;
                 if *children & bit != 0 {
                     return Err(error);
@@ -132,11 +134,41 @@ fn validate_archive(archive: &Archive, limits: ArchiveLimits) -> Result<(), Arch
             }
         }
         if row.kind == Uncertain {
-            let children = change_children.entry(row.parent.ok_or(error)?).or_default();
+            let children = &mut children[row.parent.ok_or(error)? as usize];
             if *children & 4 != 0 {
                 return Err(error);
             }
             *children |= 4;
+        }
+        if row.kind == Build {
+            let children = &mut children[row.parent.ok_or(error)? as usize];
+            if *children != 0 {
+                return Err(error);
+            }
+            *children = 1;
+            if let Some(parent) = parent.filter(|parent| parent.kind == Side) {
+                for key in [
+                    "crate_instance_id",
+                    "edition",
+                    "target_triple",
+                    "compilation_mode",
+                ] {
+                    if field_value(row, key) != field_value(parent, key) {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        if row.kind == Diagnostic && row.type_name == "comment" {
+            let parent = parent.ok_or(error)?;
+            if !parent
+                .span
+                .zip(row.span)
+                .is_some_and(|(outer, inner)| contains_span(outer, inner))
+            {
+                return Err(error);
+            }
+            children[row.parent.ok_or(error)? as usize] = 1;
         }
         if matches!(row.kind, File | Extraction) {
             scope.file = file_field(row);
@@ -172,6 +204,17 @@ fn validate_archive(archive: &Archive, limits: ArchiveLimits) -> Result<(), Arch
         scopes.push(scope);
     }
 
+    for (id, row) in archive.records.iter().enumerate() {
+        let valid = match row.kind {
+            Module if id == 0 => children[id] == 1,
+            Side => (children[id] == 1) == field_value(row, "target").is_some(),
+            CommentRun => (children[id] == 1) == (row.type_name == "violations"),
+            _ => true,
+        };
+        if !valid {
+            return Err(ArchiveError::Record(id as u32));
+        }
+    }
     if root.kind == Diff {
         if archive.records.get(1).is_none_or(|row| row.kind != Side)
             || archive.records.get(2).is_none_or(|row| row.kind != Side)
@@ -185,7 +228,7 @@ fn validate_archive(archive: &Archive, limits: ArchiveLimits) -> Result<(), Arch
             .enumerate()
             .filter(|(_, row)| row.kind == Change)
         {
-            let flags = change_children.get(&(id as u32)).copied().unwrap_or(0);
+            let flags = children[id];
             if (row.type_name == "uncertain") != (flags & 4 != 0)
                 || (archive.kind == ArchiveKind::SyntaxDiff
                     && ((row.type_name == "added" && flags != 2)
@@ -258,7 +301,12 @@ fn legal_parent(
         SyntaxNode | SyntaxToken => {
             kind == ArchiveKind::Syntax && (id == 0 || parent_is(SyntaxNode))
         }
-        OutlineNode => kind == ArchiveKind::Outline && (parent_is(File) || parent_is(OutlineNode)),
+        OutlineNode => {
+            kind == ArchiveKind::Outline
+                && (parent
+                    .is_some_and(|parent| parent.kind == File && file_field(parent).is_some())
+                    || parent_is(OutlineNode))
+        }
         Directory => {
             kind == ArchiveKind::Outline
                 && match row.type_name.as_str() {
@@ -286,7 +334,13 @@ fn legal_parent(
             parent_is(Module) && matches!(row.type_name.as_str(), "package" | "toolchain")
         }
         Diagnostic => match row.type_name.as_str() {
-            "syntax" => parent_is(File) || (kind == ArchiveKind::Syntax && row.parent == Some(0)),
+            "syntax" => {
+                parent.is_some_and(|parent| {
+                    parent.kind == File
+                        && parent.type_name != "diff_position_file"
+                        && file_field(parent).is_some()
+                }) || (kind == ArchiveKind::Syntax && row.parent == Some(0))
+            }
             "comment" => parent_is(CommentRun),
             _ => false,
         },
@@ -612,6 +666,9 @@ fn validate_payload(
     if !valid_content_fields(row) {
         return Err(error);
     }
+    if row.kind == File && !valid_file_identity(archive, row) {
+        return Err(error);
+    }
     if text("activity").is_some_and(|state| !matches!(state, "Active" | "Inactive" | "Pending")) {
         return Err(error);
     }
@@ -662,6 +719,27 @@ fn validate_payload(
                         && !has("attributes")
                         && !has("content")))
         }
+        Module => {
+            let definition = span_field(row, "definition");
+            definition.is_some() == has("file_record")
+                && definition.is_some() == has("path")
+                && definition.is_none_or(|span| Some(span.file) == file_field(row))
+                && field_value(row, "path").is_none_or(|value| {
+                    let ArchiveValue::Path(path) = value else {
+                        return false;
+                    };
+                    file_field(row)
+                        .and_then(|file| archive.files.get(file as usize))
+                        .is_some_and(|file| file.path.as_ref() == Some(path))
+                })
+        }
+        ModuleCandidate => match text("lookup") {
+            None => !has("path") && !has("file_id"),
+            Some("Listed") => has("path"),
+            Some("Missing" | "Unknown" | "OutsideRoots") => has("path") && !has("file_id"),
+            _ => false,
+        },
+        Change => valid_change_fields(row),
         Dependency | PathStep | Cfg => row.name.as_ref().is_some_and(|name| !name.is_empty()),
         Side => {
             const MODULE_FIELDS: [&str; 7] = [
@@ -821,6 +899,71 @@ fn valid_content_fields(row: &ArchiveRecord) -> bool {
         }
         _ => false,
     }
+}
+
+fn valid_file_identity(archive: &Archive, row: &ArchiveRecord) -> bool {
+    use ArchiveValue::Id;
+    let id = match field_value(row, "file_id") {
+        Some(Id(id)) => Some(id),
+        _ => None,
+    };
+    let latest_file = match field_value(row, "latest_file") {
+        Some(Id(file)) => Some(file),
+        _ => None,
+    };
+    let Some(original) = file_field(row).and_then(|id| archive.files.get(id as usize)) else {
+        return row.span.is_none()
+            && text_field(row, "content") != Some("Published")
+            && id
+                .zip(latest_file)
+                .is_none_or(|(id, latest_file)| id == latest_file);
+    };
+    if id.is_some_and(|id| id != &original.file_id)
+        || latest_file.is_some_and(|latest_file| latest_file != &original.file_id)
+    {
+        return false;
+    }
+    let revision = match field_value(row, "latest_revision") {
+        Some(Id(revision)) => decimal(revision),
+        _ => None,
+    };
+    match text_field(row, "content") {
+        None => true,
+        Some("Declared") => false,
+        Some("Published") => revision == decimal(&original.revision),
+        _ => revision > decimal(&original.revision),
+    }
+}
+
+fn valid_change_fields(row: &ArchiveRecord) -> bool {
+    let Some(ArchiveValue::Texts(fields)) = field_value(row, "fields") else {
+        return false;
+    };
+    const KNOWN: [&str; 11] = [
+        "Kind",
+        "Name",
+        "Signature",
+        "Visibility",
+        "Attributes",
+        "Docs",
+        "Initializer",
+        "Order",
+        "Origin",
+        "Resolution",
+        "Structure",
+    ];
+    let mut seen = 0_u16;
+    for field in fields {
+        let Some(index) = KNOWN.iter().position(|&known| known == field) else {
+            return false;
+        };
+        let bit = 1 << index;
+        if seen & bit != 0 {
+            return false;
+        }
+        seen |= bit;
+    }
+    true
 }
 
 fn validate_extracted_text(

@@ -794,6 +794,7 @@ fn capture_modules(
     Ok(())
 }
 
+// 比较端各有独立文件表映射。相同数值版本在不同端可保存不同文本，见 tests/serialization.rs #2。
 struct SideFiles {
     row: u32,
     edition: Option<RustEdition>,
@@ -809,6 +810,7 @@ impl SideFiles {
         let number = match self.files.entry(version_key(span.version())) {
             std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
             std::collections::btree_map::Entry::Vacant(entry) => {
+                // 低预算和待定路径仍可公开位置。没有原文字节时只保存该侧已确认的身份。
                 let file = builder.file(span.version(), self.edition, None, None)?;
                 let row = builder.row(
                     Some(self.row),
@@ -996,18 +998,9 @@ fn capture_diff(
             before.spot(builder, row, "before_scope", uncertain.before_scope)?;
             after.spot(builder, row, "after_scope", uncertain.after_scope)?;
             if let UncertainReason::Module(resolution) = uncertain.reason {
-                let (name, at) = resolution_value(resolution);
+                // 无效控制属性先使所属模块待定。比较结果在对应变化实体上保留属性位置。
+                let (name, _) = resolution_value(resolution);
                 builder.text(row, "resolution", name)?;
-                if let Some(at) = at {
-                    let files = if !before.files.contains_key(&version_key(at.version()))
-                        && after.files.contains_key(&version_key(at.version()))
-                    {
-                        &mut after
-                    } else {
-                        &mut before
-                    };
-                    files.spot(builder, row, "resolution_span", Some(at))?;
-                }
             }
             for subject in &uncertain.before_candidates {
                 capture_subject(builder, row, "before", &mut before, subject)?;

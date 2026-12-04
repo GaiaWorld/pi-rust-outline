@@ -417,6 +417,11 @@ impl CommentIndex {
 }
 
 impl<'a> Comment<'a> {
+    // 档案绑定（archive binding）在同一注释索引内核对成员的实际原分组。
+    pub(crate) fn archive_group(&self) -> usize {
+        self.archive_group_inner()
+    }
+
     /// 读取词元形状和文档方向。
     pub fn kind(&self) -> CommentKind {
         self.record().kind

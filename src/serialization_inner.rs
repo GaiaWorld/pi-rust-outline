@@ -16,6 +16,7 @@ impl<C: Codec> Serializer<C> {
             exceeded: false,
         };
         let result = self.codec.encode(archive, &mut output);
+        // 一次越界令本次输出失效，即使编解码器忽略写入错误。见 tests/serialization.rs #5。
         if output.exceeded {
             return Err(CodecError::Archive(ArchiveError::Limit(
                 ArchiveLimit::EncodedBytes,
@@ -169,10 +170,12 @@ fn known_comment(index: &CommentIndex, file: u32, span: ArchiveSpan) -> Option<C
         return None;
     }
     let original = index.source().span(span.start, span.end)?;
+    // 不相交的词元只有首个相交项可能与整个给定区间相符。
     index
         .comments_in(original)
         .ok()?
-        .find(|comment| comment.span() == original)
+        .next()
+        .filter(|comment| comment.span() == original)
 }
 
 fn matching_owner(
@@ -243,12 +246,18 @@ fn checked_owner<'a>(
             let mut owner = None;
             let mut parts = parts.iter().peekable();
             let mut previous_end = 0;
+            let mut group = None;
             for member in members {
                 let comment = known_comment(index, file, *member).ok_or(mismatch)?;
                 let body = archive_span(file, comment.body_span());
-                if comment.issue().is_some() || member.start < previous_end {
+                let current_group = comment.archive_group();
+                if comment.issue().is_some()
+                    || member.start < previous_end
+                    || group.is_some_and(|group| group != current_group)
+                {
                     return Err(mismatch);
                 }
+                group = Some(current_group);
                 previous_end = member.end;
                 let actual = comment
                     .owner()
