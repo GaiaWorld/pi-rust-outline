@@ -1,3 +1,5 @@
+//! 从两类公开视图核对 Rust 注释（comment）的语法证据、回调（callback）和提取结果。
+
 #![cfg(feature = "syntax")]
 
 use std::collections::BTreeMap;
@@ -14,6 +16,7 @@ use pi_rust_outline::syntax::{ParsedFile, RustEdition};
 
 const EDITION: RustEdition = RustEdition::Rust2021;
 
+/// 用固定版本建立独立源码对象，便于核对同键异源情况。
 fn source(text: &str) -> Arc<SourceText> {
     Arc::new(
         SourceText::from_bytes(
@@ -28,6 +31,7 @@ fn source(text: &str) -> Arc<SourceText> {
     )
 }
 
+/// 用大纲名称（outline name）辨识真正的大纲目标。
 fn name<'a>(node: &OutlineNode<'a>) -> Option<&'a str> {
     match node.name() {
         OutlineName::Named { text, .. } => Some(text),
@@ -106,6 +110,26 @@ fn test_raw_comments_and_rust_placement() {
             .count(),
         1
     );
+    let ascii = source(&" ".repeat(input.text().len()));
+    let inside_utf8 = all[0].body_span().start_byte() + 2;
+    let bad = ascii.span(inside_utf8, inside_utf8).unwrap();
+    let checked = index
+        .extract(
+            CommentSelection::One(all[0]),
+            Default::default(),
+            Some(&mut |_| {
+                Ok(CommentResponse::Applied {
+                    captures: Vec::new(),
+                    diagnostics: vec![CommentDiagnostic {
+                        span: bad,
+                        message: "分割 UTF-8".into(),
+                    }],
+                })
+            }),
+        )
+        .unwrap();
+    assert_eq!(checked.runs()[0].status, CommentStatus::InvalidResponse);
+    assert!(checked.runs()[0].diagnostics.is_empty());
 }
 
 // @trace 2
@@ -353,6 +377,36 @@ fn test_design_markers_keep_unattached_content() {
         items[4].parts()[0].start_byte(),
         items[4].parts()[0].end_byte()
     );
+
+    for missing in ["fn", "struct"] {
+        let mut called = 0;
+        let (tree, result) = comments::parse_syntax(
+            source(&format!("//@to_design body\n/// doc\n{missing}\n")),
+            EDITION,
+            Default::default(),
+            Some(&mut |_| {
+                called += 1;
+                Ok(CommentResponse::NotApplicable)
+            }),
+        );
+        assert!(!tree.diagnostics().is_empty());
+        assert_eq!(called, 1);
+        assert!(result.records().next().unwrap().owner().is_none());
+        assert_eq!(
+            result.index().comments().last().unwrap().issue(),
+            Some(CommentIssue::UnresolvedDocPlacement)
+        );
+    }
+    let (_, result) = comments::parse_syntax(
+        source("\u{feff}//@to_design before\nfn first() {}\n\u{feff}//@to_design mid\nfn second() {}\n"),
+        EDITION,
+        Default::default(),
+        None,
+    );
+    let markers = result.records().collect::<Vec<_>>();
+    assert_eq!(markers.len(), 2);
+    assert!(markers[0].owner().is_some());
+    assert!(markers[1].owner().is_none());
 }
 
 // @trace 5
@@ -510,4 +564,118 @@ fn test_independent_selection_budget_and_outline_context() {
     assert_eq!(cancelled_calls, 2);
     assert_eq!(cancelled.records().len(), 1);
     assert_eq!(cancelled.runs().len(), 1);
+}
+
+// @trace 7
+/// 外层文档的准入取决于表达式实际角色，按 Rust 编译器（rustc）的规则可复验。
+#[test]
+fn test_outer_docs_follow_expression_roles() {
+    let input = source(concat!(
+        "struct S { n: usize }\n",
+        "fn consume(_: usize) {}\n",
+        "fn f() {\n",
+        "  /// statement\n  if true {}\n",
+        "  let _ = [/// array\n    1];\n",
+        "  let _ = (/// tuple\n    2,);\n",
+        "  consume(/// argument\n    3);\n",
+        "  let _ = S { /// field\n    n: 4 };\n",
+        "  let _ = /// initializer\n  5;\n",
+        "  /// operand\n  6 + 7;\n",
+        "  let _ = { /// tail\n    8 };\n",
+        "  let _ = [/// repeat value\n    1; /// repeat count\n    2];\n",
+        "}\n",
+    ));
+    let mut called = Vec::new();
+    let (parsed, capture) = comments::parse_syntax(
+        input,
+        EDITION,
+        Default::default(),
+        Some(&mut |group| {
+            called.extend(group.comments().map(|item| item.body().trim().to_owned()));
+            Ok(CommentResponse::NotApplicable)
+        }),
+    );
+    assert_eq!(
+        called,
+        ["statement", "array", "tuple", "argument", "field", "tail"]
+    );
+    let raw = capture.index().comments().collect::<Vec<_>>();
+    for (index, shape) in [
+        (0, "IF_EXPR"),
+        (1, "LITERAL"),
+        (3, "LITERAL"),
+        (4, "RECORD_EXPR_FIELD"),
+        (7, "LITERAL"),
+    ] {
+        let owner = raw[index].owner().unwrap().syntax(&parsed).unwrap();
+        assert_eq!(owner.kind_name(), shape);
+    }
+    for index in [5, 6, 8, 9] {
+        assert_eq!(raw[index].issue(), Some(CommentIssue::InvalidDocPlacement));
+        assert!(matches!(
+            capture.runs()[index].status,
+            CommentStatus::Skipped { .. }
+        ));
+    }
+}
+
+// @trace 8
+/// 列表或引用内的围栏不属于文档直接展示的 Mermaid 片段。
+#[test]
+fn test_mermaid_omits_nested_markdown_fences() {
+    let (_, capture) = comments::parse_syntax(
+        source(concat!(
+            "/// - 项\n",
+            "///   ~~~mermaid\n///   nested\n///   ~~~\n",
+            "///\n",
+            "/// > ~~~mermaid\n/// > quoted\n/// > ~~~\n",
+            "///\n",
+            "/// <!--\n/// ~~~mermaid\n/// hidden comment\n/// ~~~\n/// -->\n",
+            "/// <pre>\n/// ~~~mermaid\n/// hidden pre\n/// ~~~\n/// </pre>\n",
+            "/// ~~~mermaid\n/// direct\n/// ~~~\n",
+            "fn outside() {}\n",
+        )),
+        EDITION,
+        Default::default(),
+        None,
+    );
+    assert_eq!(
+        capture
+            .records()
+            .map(|record| record.text())
+            .collect::<Vec<_>>(),
+        ["direct"]
+    );
+    assert!(capture.runs()[0].unclosed_mermaid.is_none());
+}
+
+// @trace 9
+/// Rust 空白（whitespace）词元可连接相邻的文档及设计标记。
+#[test]
+fn test_rust_whitespace_preserves_groups_and_design_ownership() {
+    let (_, outline, capture) = comments::parse_views(
+        source(concat!(
+            "//@to_design: linked\n",
+            "\u{200e} /// first\n",
+            "\u{200f} /// second\n",
+            "fn same() {}\n",
+        )),
+        EDITION,
+        Default::default(),
+        None,
+    );
+    assert_eq!(
+        capture
+            .index()
+            .groups()
+            .map(|group| group.comments().len())
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let item = capture.records().next().unwrap();
+    assert_eq!(item.text(), "linked");
+    assert_eq!(
+        name(&item.owner().unwrap().outline(&outline).unwrap()),
+        Some("same")
+    );
 }

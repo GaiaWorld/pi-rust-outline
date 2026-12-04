@@ -1,4 +1,5 @@
-use ra_ap_rustc_lexer::{tokenize, DocStyle, FrontmatterAllowed, TokenKind};
+use ra_ap_rustc_lexer::{is_whitespace, tokenize, DocStyle, FrontmatterAllowed, TokenKind};
+use ra_ap_syntax::ast::HasName;
 use ra_ap_syntax::{ast, AstNode, AstToken, SyntaxKind, SyntaxNode, SyntaxToken, TextRange};
 
 fn format_lookup_error_inner(
@@ -464,6 +465,7 @@ fn has_bare_carriage_return(text: &str) -> bool {
 
 fn doc_owner(token: &SyntaxToken, style: DocStyle) -> Result<SyntaxNode, CommentIssue> {
     use SyntaxKind as Kind;
+    // 文档包装可出现在词元树或恢复区域，必须另外确认 Rust 中允许的属性角色。
     if token
         .parent_ancestors()
         .any(|node| matches!(node.kind(), Kind::TOKEN_TREE | Kind::ERROR))
@@ -476,6 +478,9 @@ fn doc_owner(token: &SyntaxToken, style: DocStyle) -> Result<SyntaxNode, Comment
         .and_then(|wrapper| wrapper.parent())
         .ok_or(CommentIssue::InvalidDocPlacement)?;
     if style == DocStyle::Outer {
+        if !named_target_exists(&container) {
+            return Err(CommentIssue::UnresolvedDocPlacement);
+        }
         return outer_doc_position(&container)
             .then_some(container)
             .ok_or(CommentIssue::InvalidDocPlacement);
@@ -503,7 +508,7 @@ fn doc_owner(token: &SyntaxToken, style: DocStyle) -> Result<SyntaxNode, Comment
             let parent = block.parent().ok_or(CommentIssue::InvalidDocPlacement)?;
             if parent.kind() == Kind::FN {
                 Ok(parent)
-            } else if block_accepts_docs(&block) {
+            } else if standalone_expression(&block) {
                 Ok(block)
             } else {
                 Err(CommentIssue::InvalidDocPlacement)
@@ -513,29 +518,31 @@ fn doc_owner(token: &SyntaxToken, style: DocStyle) -> Result<SyntaxNode, Comment
     }
 }
 
+fn named_target_exists(node: &SyntaxNode) -> bool {
+    ast::AnyHasName::cast(node.clone()).is_none_or(|named| {
+        named.name().is_some()
+            || ast::Const::cast(node.clone()).is_some_and(|item| item.underscore_token().is_some())
+    })
+}
+
 fn outer_doc_position(node: &SyntaxNode) -> bool {
     use SyntaxKind as Kind;
     let kind = node.kind();
     if ast::Item::can_cast(kind) {
         return match node.parent().map(|parent| parent.kind()) {
-            Some(Kind::ASSOC_ITEM_LIST) => matches!(
-                kind,
-                Kind::FN | Kind::CONST | Kind::TYPE_ALIAS | Kind::MACRO_CALL
-            ),
-            Some(Kind::EXTERN_ITEM_LIST) => matches!(
-                kind,
-                Kind::FN | Kind::STATIC | Kind::TYPE_ALIAS | Kind::MACRO_CALL
-            ),
+            Some(Kind::ASSOC_ITEM_LIST) => ast::AssocItem::can_cast(kind),
+            Some(Kind::EXTERN_ITEM_LIST) => ast::ExternItem::can_cast(kind),
             _ => true,
         };
     }
-    if kind == Kind::BLOCK_EXPR {
-        return block_accepts_docs(node);
+    if ast::Expr::can_cast(kind) {
+        return outer_expression_docs(node);
     }
     matches!(
         kind,
         Kind::VARIANT
             | Kind::RECORD_FIELD
+            | Kind::RECORD_EXPR_FIELD
             | Kind::TUPLE_FIELD
             | Kind::MATCH_ARM
             | Kind::LET_STMT
@@ -545,7 +552,7 @@ fn outer_doc_position(node: &SyntaxNode) -> bool {
     )
 }
 
-fn block_accepts_docs(node: &SyntaxNode) -> bool {
+fn standalone_expression(node: &SyntaxNode) -> bool {
     use SyntaxKind as Kind;
     let Some(parent) = node.parent() else {
         return false;
@@ -556,6 +563,26 @@ fn block_accepts_docs(node: &SyntaxNode) -> bool {
             .parent()
             .is_some_and(|node| node.kind() == Kind::STMT_LIST),
         _ => false,
+    }
+}
+
+fn outer_expression_docs(node: &SyntaxNode) -> bool {
+    use SyntaxKind as Kind;
+    if matches!(
+        node.kind(),
+        Kind::BIN_EXPR | Kind::RANGE_EXPR | Kind::CAST_EXPR
+    ) {
+        return false;
+    }
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        Kind::ARG_LIST | Kind::TUPLE_EXPR => true,
+        Kind::ARRAY_EXPR => {
+            ast::ArrayExpr::cast(parent).is_some_and(|array| array.semicolon_token().is_none())
+        }
+        _ => standalone_expression(node),
     }
 }
 
@@ -583,12 +610,11 @@ fn adjacent_gap(source: &SourceText, start: u32, end: u32) -> bool {
         .is_some_and(|between| {
             let mut breaks = 0;
             between.chars().all(|character| match character {
-                ' ' | '\t' | '\r' => true,
                 '\n' => {
                     breaks += 1;
                     breaks <= 1
                 }
-                _ => false,
+                _ => is_whitespace(character),
             })
         })
 }
@@ -637,7 +663,10 @@ fn attach_design_comments(source: &SourceText, root: &SyntaxNode, comments: &mut
             Kind::FN | Kind::STRUCT | Kind::ENUM | Kind::UNION | Kind::TRAIT | Kind::TYPE_ALIAS
         )
     }) {
-        if !outer_doc_position(&node) || node.ancestors().any(|node| node.kind() == Kind::ERROR) {
+        if !outer_doc_position(&node)
+            || !named_target_exists(&node)
+            || node.ancestors().any(|node| node.kind() == Kind::ERROR)
+        {
             continue;
         }
         let mut attributes = Vec::new();
@@ -664,6 +693,7 @@ fn attach_design_comments(source: &SourceText, root: &SyntaxNode, comments: &mut
         let mut cursor = first.prev_token();
         let mut location = None;
 
+        // 只越过本声明的前置属性及已知设计标记。每次检查原文空行和实际词法容器。
         while let Some(token) = cursor {
             if token.kind() == Kind::WHITESPACE {
                 cursor = token.prev_token();
@@ -712,12 +742,11 @@ fn attach_design_comments(source: &SourceText, root: &SyntaxNode, comments: &mut
 
 fn stands_alone(source: &SourceText, start: u32) -> bool {
     let prefix = &source.text()[..start as usize];
-    let before = prefix.rsplit_once('\n').map_or(prefix, |(_, last)| last);
-    before
-        .strip_prefix('\u{feff}')
-        .unwrap_or(before)
-        .chars()
-        .all(horizontal)
+    let before = match prefix.rsplit_once('\n') {
+        Some((_, current_line)) => current_line,
+        None => prefix.strip_prefix('\u{feff}').unwrap_or(prefix),
+    };
+    before.chars().all(is_whitespace)
 }
 
 fn extract_groups(
@@ -827,6 +856,7 @@ fn run_group(
     let Some(callback) = callback else {
         return Some((run, records));
     };
+    // 回调（callback）及内置结果在同一组中提交。显式停止或失败不泄漏本组片段。
     match callback(group) {
         Ok(CommentResponse::Stop) => return None,
         Ok(CommentResponse::NotApplicable) => run.status = CommentStatus::NotApplicable,
@@ -969,6 +999,7 @@ fn builtin_captures(
     }
     let source = group.index.source();
     let mut fence: Option<DocFence> = None;
+    let mut markdown = DocMarkdown::default();
     for comment in group.comments() {
         let body = comment.body();
         let mut line_start = comment.body_span().start_byte();
@@ -983,6 +1014,7 @@ fn builtin_captures(
             line_start += input.len() as u32
                 + u32::from(line_start + (input.len() as u32) < comment.body_span().end_byte());
 
+            // 任一语言的围栏内只寻找自身关闭标记，避免把示例文字当成新围栏。
             if let Some(open) = &mut fence {
                 if is_closing_fence(doc_line, open) {
                     if open.mermaid {
@@ -1007,7 +1039,9 @@ fn builtin_captures(
                     let span = source.span(start + skip, end).expect("文档行的原始范围");
                     open.parts.push(span);
                 }
-            } else if let Some((symbol, indent, width, rest)) = fence_prefix(doc_line) {
+            } else if let Some((symbol, indent, width, rest)) =
+                direct_fence(doc_line, &mut markdown)
+            {
                 if symbol == 0x60 && rest.as_bytes().contains(&0x60) {
                     continue;
                 }
@@ -1030,6 +1064,262 @@ fn builtin_captures(
     fence
         .filter(|fence| fence.mermaid)
         .map(|fence| fence.marker)
+}
+
+struct DocList {
+    content_indent: usize,
+    after_blank: bool,
+}
+
+#[derive(Default)]
+struct DocMarkdown {
+    list: Option<DocList>,
+    html: Option<HtmlBlock>,
+    paragraph: bool,
+}
+
+fn direct_fence<'a>(
+    line: &'a str,
+    markdown: &mut DocMarkdown,
+) -> Option<(u8, usize, usize, &'a str)> {
+    let mut indent = 0;
+    for byte in line.bytes() {
+        match byte {
+            b' ' => indent += 1,
+            b'\t' => indent += 4 - indent % 4,
+            _ => break,
+        }
+    }
+    let text = line.trim_start_matches(horizontal);
+    if let Some(block) = markdown.html {
+        if block.ends(line) {
+            markdown.html = None;
+        }
+        return None;
+    }
+    if let Some(item) = &mut markdown.list {
+        if text.is_empty() {
+            item.after_blank = true;
+            return None;
+        }
+        if indent >= item.content_indent {
+            item.after_blank = false;
+            return None;
+        }
+        // 普通未缩进文字可能延续列表段落。围栏、标题或独立段落开始新的文档块。
+        if item.after_blank || text.starts_with(['#', '>']) || fence_prefix(line).is_some() {
+            markdown.list = None;
+        }
+    }
+    if indent <= 3 {
+        if let Some(block) = html_block_start(text, markdown.paragraph) {
+            markdown.html = (!block.ends(line)).then_some(block);
+            markdown.list = None;
+            markdown.paragraph = false;
+            return None;
+        }
+        if let Some(width) = list_content_width(text) {
+            markdown.list = Some(DocList {
+                content_indent: indent + width,
+                after_blank: false,
+            });
+            markdown.paragraph = false;
+            return None;
+        }
+    }
+    let fence = fence_prefix(line);
+    markdown.paragraph = fence.is_none() && !text.is_empty() && !text.starts_with(['#', '>']);
+    fence
+}
+
+#[derive(Clone, Copy)]
+enum HtmlBlock {
+    Delimiter(&'static str),
+    RawTag,
+    UntilBlank,
+}
+
+impl HtmlBlock {
+    fn ends(self, line: &str) -> bool {
+        match self {
+            Self::Delimiter(end) => line.contains(end),
+            Self::UntilBlank => line.trim_matches(horizontal).is_empty(),
+            Self::RawTag => ["</pre>", "</script>", "</style>", "</textarea>"]
+                .iter()
+                .any(|end| {
+                    line.as_bytes()
+                        .windows(end.len())
+                        .any(|window| window.eq_ignore_ascii_case(end.as_bytes()))
+                }),
+        }
+    }
+}
+
+fn html_block_start(text: &str, paragraph: bool) -> Option<HtmlBlock> {
+    let tag = text.strip_prefix('<')?;
+    for (start, end) in [("!--", "-->"), ("?", "?>"), ("![CDATA[", "]]>")] {
+        if tag.starts_with(start) {
+            return Some(HtmlBlock::Delimiter(end));
+        }
+    }
+    if tag
+        .strip_prefix('!')
+        .and_then(|body| body.as_bytes().first())
+        .is_some_and(u8::is_ascii_alphabetic)
+    {
+        return Some(HtmlBlock::Delimiter(">"));
+    }
+    let name_start = tag.strip_prefix('/').unwrap_or(tag);
+    if !name_start
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+    {
+        return None;
+    }
+    let name_end = name_start
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        .count();
+    let (name, rest) = name_start.split_at(name_end);
+    let raw = ["pre", "script", "style", "textarea"]
+        .iter()
+        .any(|tag| name.eq_ignore_ascii_case(tag));
+    if raw && !tag.starts_with('/') && (rest.is_empty() || rest.starts_with([' ', '\t', '>'])) {
+        return Some(HtmlBlock::RawTag);
+    }
+    // 这些 HTML 标签与普通 Markdown 段落分界，空行结束相应的 HTML 块。
+    const BLOCK_TAGS: &[&str] = &[
+        "address",
+        "article",
+        "aside",
+        "base",
+        "basefont",
+        "blockquote",
+        "body",
+        "caption",
+        "center",
+        "col",
+        "colgroup",
+        "dd",
+        "details",
+        "dialog",
+        "dir",
+        "div",
+        "dl",
+        "dt",
+        "fieldset",
+        "figcaption",
+        "figure",
+        "footer",
+        "form",
+        "frame",
+        "frameset",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "head",
+        "header",
+        "hr",
+        "html",
+        "iframe",
+        "legend",
+        "li",
+        "link",
+        "main",
+        "menu",
+        "menuitem",
+        "nav",
+        "noframes",
+        "ol",
+        "optgroup",
+        "option",
+        "p",
+        "param",
+        "search",
+        "section",
+        "summary",
+        "table",
+        "tbody",
+        "td",
+        "tfoot",
+        "th",
+        "thead",
+        "title",
+        "tr",
+        "track",
+        "ul",
+    ];
+    if !(rest.is_empty() || rest.starts_with([' ', '\t', '>']) || rest.starts_with("/>")) {
+        return None;
+    }
+    if BLOCK_TAGS.iter().any(|tag| name.eq_ignore_ascii_case(tag))
+        || (!paragraph && !raw && standalone_html_tag(rest))
+    {
+        return Some(HtmlBlock::UntilBlank);
+    }
+    None
+}
+
+fn standalone_html_tag(rest: &str) -> bool {
+    let mut quote = None;
+    for (index, byte) in rest.bytes().enumerate() {
+        if let Some(open) = quote {
+            if open == byte {
+                quote = None;
+            }
+            continue;
+        }
+        match byte {
+            b'\'' | b'"' => quote = Some(byte),
+            b'>' => return rest[index + 1..].trim_matches(horizontal).is_empty(),
+            b'<' => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn list_content_width(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let marker = match *bytes.first()? {
+        symbol @ (b'+' | b'-' | b'*') => {
+            if symbol != b'+'
+                && bytes
+                    .iter()
+                    .filter(|&&byte| !matches!(byte, b' ' | b'\t'))
+                    .count()
+                    >= 3
+                && bytes
+                    .iter()
+                    .all(|&byte| byte == symbol || matches!(byte, b' ' | b'\t'))
+            {
+                return None;
+            }
+            1
+        }
+        b'0'..=b'9' => {
+            let digits = bytes
+                .iter()
+                .take_while(|digit| digit.is_ascii_digit())
+                .count();
+            if digits > 9 || !matches!(bytes.get(digits), Some(b'.' | b')')) {
+                return None;
+            }
+            digits + 1
+        }
+        _ => return None,
+    };
+    let rest = &text[marker..];
+    let space = rest.len() - rest.trim_start_matches(horizontal).len();
+    if space == 0 && !rest.is_empty() {
+        return None;
+    }
+    let padding = if (1..=4).contains(&space) { space } else { 1 };
+    Some(marker + padding)
 }
 
 fn doc_line_text(line: &str, block_continuation: bool) -> &str {

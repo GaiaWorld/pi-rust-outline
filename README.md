@@ -1,6 +1,6 @@
 # pi-rust-outline
 
-本库的目标是生成和比较 Rust 源码的具体语法树（CST）和模块大纲（module outline）。当前版本提供文件清单（inventory）、整文件和分块接收、逐文件发布、UTF-8 编码（encoding）校验及源码位置（source span）读取。可生成单文件解析（single-file parsing）结果、单文件大纲（file outline）、目录大纲（directory outline）和逻辑模块树（logical module tree）。
+本库的目标是生成和比较 Rust 源码的具体语法树（CST）和模块大纲（module outline）。当前版本提供文件清单（inventory）、整文件和分块接收、逐文件发布、UTF-8 编码（encoding）校验及源码位置（source span）读取。可生成单文件解析（single-file parsing）结果、单文件大纲（file outline）、目录大纲（directory outline）和逻辑模块树（logical module tree），也可在构造时同步提取注释（comment）。
 
 目标平台为 Linux、Windows、Android 和 `wasm32-unknown-unknown`。本库使用 Rust 2021。源码输入和单文件解析（single-file parsing）已使用默认工具链（toolchain）的 `rustc 1.99.0-nightly (eff8269f7)`，在 Linux、Windows 原生环境和浏览器专用工作线程（Dedicated Web Worker）通过运行测试。最低支持 Rust 版本（MSRV）随发布验证（release verification）确定。
 
@@ -12,7 +12,7 @@
 
 ## Cargo 功能开关（feature）
 
-默认构建提供文件清单（inventory）、源码输入和文件内容提交（file content submission）。启用 `syntax` 功能开关（feature）可使用单文件解析（single-file parsing）、单文件大纲（file outline）、目录大纲（directory outline）和逻辑模块树（logical module tree）。固定版 `ra_ap_syntax 0.0.369` 解析器（parser）要求 Rust 1.98 或更高版本。
+默认构建提供文件清单（inventory）、源码输入和文件内容提交（file content submission）。启用 `syntax` 功能开关（feature）可使用单文件解析（single-file parsing）、单文件大纲（file outline）、目录大纲（directory outline）、逻辑模块树（logical module tree）和注释提取（comment extraction）。固定版 `ra_ap_syntax 0.0.369` 解析器（parser）要求 Rust 1.98 或更高版本。
 
 启用 `syntax` 时，在最终应用的 `Cargo.toml` 中使用以下配置。
 
@@ -403,17 +403,17 @@ use pi_rust_outline::{
 use std::sync::Arc;
 # #[cfg(feature = "syntax")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-let bytes = "//@to_design: 先检查输入\nfn decode() {}\n".as_bytes().to_vec();
-let source = Arc::new(SourceText::from_bytes(FileVersion { file_id: 1, revision: 0 }, bytes, 1024)?);
-let (parsed, outline, extracted) = parse_views(source, RustEdition::Rust2021, CommentOptions::default(), None);
-let function = outline.roots().next().expect("函数条目");
-let design = extracted.for_outline(&function)?.next().expect("设计说明");
-assert_eq!(design.kind(), &ExtractedKind::Design);
-assert_eq!(design.text(), "先检查输入");
-let syntax = design.owner().expect("相邻声明").syntax(&parsed)?;
-assert_eq!(syntax.kind_name(), "FN");
-assert_eq!(extracted.for_syntax(&syntax)?.count(), 1);
-# Ok(())
+    let bytes = "//@to_design: 先检查输入\nfn decode() {}\n".as_bytes().to_vec();
+    let source = Arc::new(SourceText::from_bytes(FileVersion { file_id: 1, revision: 0 }, bytes, 1024)?);
+    let (parsed, outline, extracted) = parse_views(source, RustEdition::Rust2021, CommentOptions::default(), None);
+    let function = outline.roots().next().expect("函数条目");
+    let design = extracted.for_outline(&function)?.next().expect("设计说明");
+    assert_eq!(design.kind(), &ExtractedKind::Design);
+    assert_eq!(design.text(), "先检查输入");
+    let syntax = design.owner().expect("相邻声明").syntax(&parsed)?;
+    assert_eq!(syntax.kind_name(), "FN");
+    assert_eq!(extracted.for_syntax(&syntax)?.count(), 1);
+#   Ok(())
 # }
 # #[cfg(not(feature = "syntax"))]
 # fn main() {}
