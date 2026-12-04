@@ -1,3 +1,4 @@
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
 use ra_ap_rustc_lexer::{is_whitespace, tokenize, DocStyle, FrontmatterAllowed, TokenKind};
 use ra_ap_syntax::ast::HasName;
 use ra_ap_syntax::{ast, AstNode, AstToken, SyntaxKind, SyntaxNode, SyntaxToken, TextRange};
@@ -994,332 +995,142 @@ fn builtin_captures(
         });
         return None;
     }
-    if !matches!(record.owner, Some((_, CommentOwnership::RustDoc))) {
+    if !matches!(record.owner, Some((_, CommentOwnership::RustDoc)))
+        || !group
+            .comments()
+            .any(|comment| comment.body().contains("mermaid"))
+    {
         return None;
     }
+
     let source = group.index.source();
-    let mut fence: Option<DocFence> = None;
-    let mut markdown = DocMarkdown::default();
+    let (markdown, lines) = doc_markdown(group);
+    let mut depth = 0;
+    let mut unclosed = None;
+    for (event, range) in Parser::new_ext(&markdown, Options::empty()).into_offset_iter() {
+        match event {
+            Event::Start(tag) => {
+                if depth == 0 && matches!(tag, Tag::CodeBlock(CodeBlockKind::Fenced(_))) {
+                    match mermaid_from_range(source, &lines, range, record.owner) {
+                        Some(Ok(record)) => records.push(record),
+                        Some(Err(marker)) => unclosed = Some(marker),
+                        None => {}
+                    }
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
+    }
+    unclosed
+}
+
+struct DocLine {
+    markdown_offset: usize,
+    original: SourceSpan,
+    comment: usize,
+}
+
+fn doc_markdown(group: CommentGroup<'_>) -> (String, Vec<DocLine>) {
+    let source = group.index.source();
+    let mut text = String::new();
+    let mut lines = Vec::new();
+
+    // 构造 Markdown 行时建立原始字节映射。上游事件的文本可以有展开后的制表符，
+    // 交付的正文和位置始终据原始行产生。
     for comment in group.comments() {
-        let body = comment.body();
-        let mut line_start = comment.body_span().start_byte();
+        let mut source_start = comment.body_span().start_byte();
+        let source_end = comment.body_span().end_byte();
         let block = matches!(
             comment.kind(),
             CommentKind::OuterBlockDoc | CommentKind::InnerBlockDoc
         );
-        for (line_index, input) in body.split('\n').enumerate() {
+        for (index, input) in comment.body().split('\n').enumerate() {
             let line = input.strip_suffix('\r').unwrap_or(input);
-            let doc_line = doc_line_text(line, block && line_index > 0);
-            let start = line_start + (line.len() - doc_line.len()) as u32;
-            line_start += input.len() as u32
-                + u32::from(line_start + (input.len() as u32) < comment.body_span().end_byte());
-
-            // 任一语言的围栏内只寻找自身关闭标记，避免把示例文字当成新围栏。
-            if let Some(open) = &mut fence {
-                if is_closing_fence(doc_line, open) {
-                    if open.mermaid {
-                        records.push(ExtractedRecord {
-                            kind: ExtractedKind::Mermaid,
-                            marker: Some(open.marker),
-                            parts: std::mem::take(&mut open.parts),
-                            comments: (open.comment..=comment.position).collect(),
-                            text: String::new(),
-                            fields: BTreeMap::new(),
-                            owner: record.owner,
-                        });
-                    }
-                    fence = None;
-                } else if open.mermaid {
-                    let skip = doc_line
-                        .bytes()
-                        .take(open.indent)
-                        .take_while(|&byte| byte == b' ')
-                        .count() as u32;
-                    let end = start + doc_line.len() as u32;
-                    let span = source.span(start + skip, end).expect("文档行的原始范围");
-                    open.parts.push(span);
-                }
-            } else if let Some((symbol, indent, width, rest)) =
-                direct_fence(doc_line, &mut markdown)
-            {
-                if symbol == 0x60 && rest.as_bytes().contains(&0x60) {
-                    continue;
-                }
-                let end = start + doc_line.trim_end_matches(horizontal).len() as u32;
-                let marker = source
-                    .span(start + indent as u32, end)
-                    .expect("围栏起始行的原始范围");
-                fence = Some(DocFence {
-                    symbol,
-                    width,
-                    indent,
-                    mermaid: rest.split_ascii_whitespace().next() == Some("mermaid"),
-                    marker,
-                    comment: comment.position,
-                    parts: Vec::new(),
-                });
+            let body = doc_line_text(line, block && index > 0);
+            let start = source_start + (line.len() - body.len()) as u32;
+            let end = start + body.len() as u32;
+            if !lines.is_empty() {
+                text.push('\n');
             }
-        }
-    }
-    fence
-        .filter(|fence| fence.mermaid)
-        .map(|fence| fence.marker)
-}
-
-struct DocList {
-    content_indent: usize,
-    after_blank: bool,
-}
-
-#[derive(Default)]
-struct DocMarkdown {
-    list: Option<DocList>,
-    html: Option<HtmlBlock>,
-    paragraph: bool,
-}
-
-fn direct_fence<'a>(
-    line: &'a str,
-    markdown: &mut DocMarkdown,
-) -> Option<(u8, usize, usize, &'a str)> {
-    let mut indent = 0;
-    for byte in line.bytes() {
-        match byte {
-            b' ' => indent += 1,
-            b'\t' => indent += 4 - indent % 4,
-            _ => break,
-        }
-    }
-    let text = line.trim_start_matches(horizontal);
-    if let Some(block) = markdown.html {
-        if block.ends(line) {
-            markdown.html = None;
-        }
-        return None;
-    }
-    if let Some(item) = &mut markdown.list {
-        if text.is_empty() {
-            item.after_blank = true;
-            return None;
-        }
-        if indent >= item.content_indent {
-            item.after_blank = false;
-            return None;
-        }
-        // 普通未缩进文字可能延续列表段落。围栏、标题或独立段落开始新的文档块。
-        if item.after_blank || text.starts_with(['#', '>']) || fence_prefix(line).is_some() {
-            markdown.list = None;
-        }
-    }
-    if indent <= 3 {
-        if let Some(block) = html_block_start(text, markdown.paragraph) {
-            markdown.html = (!block.ends(line)).then_some(block);
-            markdown.list = None;
-            markdown.paragraph = false;
-            return None;
-        }
-        if let Some(width) = list_content_width(text) {
-            markdown.list = Some(DocList {
-                content_indent: indent + width,
-                after_blank: false,
+            lines.push(DocLine {
+                markdown_offset: text.len(),
+                original: source.span(start, end).expect("文档行的原始范围"),
+                comment: comment.position,
             });
-            markdown.paragraph = false;
-            return None;
+            text.push_str(body);
+            source_start += input.len() as u32;
+            if source_start < source_end {
+                source_start += 1;
+            }
         }
     }
-    let fence = fence_prefix(line);
-    markdown.paragraph = fence.is_none() && !text.is_empty() && !text.starts_with(['#', '>']);
-    fence
+    (text, lines)
 }
 
-#[derive(Clone, Copy)]
-enum HtmlBlock {
-    Delimiter(&'static str),
-    RawTag,
-    UntilBlank,
-}
-
-impl HtmlBlock {
-    fn ends(self, line: &str) -> bool {
-        match self {
-            Self::Delimiter(end) => line.contains(end),
-            Self::UntilBlank => line.trim_matches(horizontal).is_empty(),
-            Self::RawTag => ["</pre>", "</script>", "</style>", "</textarea>"]
-                .iter()
-                .any(|end| {
-                    line.as_bytes()
-                        .windows(end.len())
-                        .any(|window| window.eq_ignore_ascii_case(end.as_bytes()))
-                }),
-        }
-    }
-}
-
-fn html_block_start(text: &str, paragraph: bool) -> Option<HtmlBlock> {
-    let tag = text.strip_prefix('<')?;
-    for (start, end) in [("!--", "-->"), ("?", "?>"), ("![CDATA[", "]]>")] {
-        if tag.starts_with(start) {
-            return Some(HtmlBlock::Delimiter(end));
-        }
-    }
-    if tag
-        .strip_prefix('!')
-        .and_then(|body| body.as_bytes().first())
-        .is_some_and(u8::is_ascii_alphabetic)
-    {
-        return Some(HtmlBlock::Delimiter(">"));
-    }
-    let name_start = tag.strip_prefix('/').unwrap_or(tag);
-    if !name_start
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_alphabetic)
-    {
+fn mermaid_from_range(
+    source: &SourceText,
+    lines: &[DocLine],
+    range: Range<usize>,
+    owner: Option<(SyntaxLocation, CommentOwnership)>,
+) -> Option<Result<ExtractedRecord, SourceSpan>> {
+    let open = lines
+        .partition_point(|line| line.markdown_offset <= range.start)
+        .checked_sub(1)?;
+    let close = lines
+        .partition_point(|line| line.markdown_offset < range.end)
+        .checked_sub(1)?;
+    let opener = &lines[open];
+    let open_text = source.slice(opener.original)?;
+    let (symbol, indent, width, info) = fence_prefix(open_text)?;
+    if info.split_ascii_whitespace().next() != Some("mermaid") {
         return None;
     }
-    let name_end = name_start
-        .bytes()
-        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
-        .count();
-    let (name, rest) = name_start.split_at(name_end);
-    let raw = ["pre", "script", "style", "textarea"]
+    let marker = source.span(
+        opener.original.start_byte() + indent as u32,
+        opener.original.start_byte() + open_text.trim_end_matches(horizontal).len() as u32,
+    )?;
+
+    // CommonMark 允许 EOF 隐式结束代码块，提取规则要求原文有明确闭围栏。
+    if close <= open
+        || !source
+            .slice(lines[close].original)
+            .and_then(fence_prefix)
+            .is_some_and(|(end_symbol, _, end_width, rest)| {
+                end_symbol == symbol
+                    && end_width >= width
+                    && rest.trim_matches(horizontal).is_empty()
+            })
+    {
+        return Some(Err(marker));
+    }
+    let parts = lines[open + 1..close]
         .iter()
-        .any(|tag| name.eq_ignore_ascii_case(tag));
-    if raw && !tag.starts_with('/') && (rest.is_empty() || rest.starts_with([' ', '\t', '>'])) {
-        return Some(HtmlBlock::RawTag);
-    }
-    // 这些 HTML 标签与普通 Markdown 段落分界，空行结束相应的 HTML 块。
-    const BLOCK_TAGS: &[&str] = &[
-        "address",
-        "article",
-        "aside",
-        "base",
-        "basefont",
-        "blockquote",
-        "body",
-        "caption",
-        "center",
-        "col",
-        "colgroup",
-        "dd",
-        "details",
-        "dialog",
-        "dir",
-        "div",
-        "dl",
-        "dt",
-        "fieldset",
-        "figcaption",
-        "figure",
-        "footer",
-        "form",
-        "frame",
-        "frameset",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "head",
-        "header",
-        "hr",
-        "html",
-        "iframe",
-        "legend",
-        "li",
-        "link",
-        "main",
-        "menu",
-        "menuitem",
-        "nav",
-        "noframes",
-        "ol",
-        "optgroup",
-        "option",
-        "p",
-        "param",
-        "search",
-        "section",
-        "summary",
-        "table",
-        "tbody",
-        "td",
-        "tfoot",
-        "th",
-        "thead",
-        "title",
-        "tr",
-        "track",
-        "ul",
-    ];
-    if !(rest.is_empty() || rest.starts_with([' ', '\t', '>']) || rest.starts_with("/>")) {
-        return None;
-    }
-    if BLOCK_TAGS.iter().any(|tag| name.eq_ignore_ascii_case(tag))
-        || (!paragraph && !raw && standalone_html_tag(rest))
-    {
-        return Some(HtmlBlock::UntilBlank);
-    }
-    None
-}
-
-fn standalone_html_tag(rest: &str) -> bool {
-    let mut quote = None;
-    for (index, byte) in rest.bytes().enumerate() {
-        if let Some(open) = quote {
-            if open == byte {
-                quote = None;
-            }
-            continue;
-        }
-        match byte {
-            b'\'' | b'"' => quote = Some(byte),
-            b'>' => return rest[index + 1..].trim_matches(horizontal).is_empty(),
-            b'<' => return false,
-            _ => {}
-        }
-    }
-    false
-}
-
-fn list_content_width(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let marker = match *bytes.first()? {
-        symbol @ (b'+' | b'-' | b'*') => {
-            if symbol != b'+'
-                && bytes
-                    .iter()
-                    .filter(|&&byte| !matches!(byte, b' ' | b'\t'))
-                    .count()
-                    >= 3
-                && bytes
-                    .iter()
-                    .all(|&byte| byte == symbol || matches!(byte, b' ' | b'\t'))
-            {
-                return None;
-            }
-            1
-        }
-        b'0'..=b'9' => {
-            let digits = bytes
-                .iter()
-                .take_while(|digit| digit.is_ascii_digit())
-                .count();
-            if digits > 9 || !matches!(bytes.get(digits), Some(b'.' | b')')) {
-                return None;
-            }
-            digits + 1
-        }
-        _ => return None,
-    };
-    let rest = &text[marker..];
-    let space = rest.len() - rest.trim_start_matches(horizontal).len();
-    if space == 0 && !rest.is_empty() {
-        return None;
-    }
-    let padding = if (1..=4).contains(&space) { space } else { 1 };
-    Some(marker + padding)
+        .map(|line| {
+            let original = source.slice(line.original).expect("已校验的文档行");
+            let removed = original
+                .bytes()
+                .take(indent)
+                .take_while(|&byte| byte == b' ')
+                .count() as u32;
+            source
+                .span(
+                    line.original.start_byte() + removed,
+                    line.original.end_byte(),
+                )
+                .expect("去除 ASCII 缩进后的文档范围")
+        })
+        .collect();
+    Some(Ok(ExtractedRecord {
+        kind: ExtractedKind::Mermaid,
+        marker: Some(marker),
+        parts,
+        comments: (opener.comment..=lines[close].comment).collect(),
+        text: String::new(),
+        fields: BTreeMap::new(),
+        owner,
+    }))
 }
 
 fn doc_line_text(line: &str, block_continuation: bool) -> &str {
@@ -1339,16 +1150,6 @@ fn strip_first_horizontal(text: &str) -> &str {
     }
 }
 
-struct DocFence {
-    symbol: u8,
-    width: usize,
-    indent: usize,
-    mermaid: bool,
-    marker: SourceSpan,
-    comment: usize,
-    parts: Vec<SourceSpan>,
-}
-
 fn fence_prefix(line: &str) -> Option<(u8, usize, usize, &str)> {
     let bytes = line.as_bytes();
     let indent = bytes.iter().take_while(|&&byte| byte == b' ').count();
@@ -1361,10 +1162,4 @@ fn fence_prefix(line: &str) -> Option<(u8, usize, usize, &str)> {
         .take_while(|&&byte| byte == symbol)
         .count();
     (width >= 3).then(|| (symbol, indent, width, &line[indent + width..]))
-}
-
-fn is_closing_fence(line: &str, open: &DocFence) -> bool {
-    fence_prefix(line).is_some_and(|(symbol, _, width, rest)| {
-        symbol == open.symbol && width >= open.width && rest.trim_matches(horizontal).is_empty()
-    })
 }

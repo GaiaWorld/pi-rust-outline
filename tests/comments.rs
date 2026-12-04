@@ -633,6 +633,8 @@ fn test_mermaid_omits_nested_markdown_fences() {
             "/// <!--\n/// ~~~mermaid\n/// hidden comment\n/// ~~~\n/// -->\n",
             "/// <pre>\n/// ~~~mermaid\n/// hidden pre\n/// ~~~\n/// </pre>\n",
             "/// ~~~mermaid\n/// direct\n/// ~~~\n",
+            "/// A paragraph\n/// 2. continues the paragraph\n",
+            "///    ~~~mermaid\n/// top level\n///    ~~~\n",
             "fn outside() {}\n",
         )),
         EDITION,
@@ -644,9 +646,20 @@ fn test_mermaid_omits_nested_markdown_fences() {
             .records()
             .map(|record| record.text())
             .collect::<Vec<_>>(),
-        ["direct"]
+        ["direct", "top level"]
     );
     assert!(capture.runs()[0].unclosed_mermaid.is_none());
+    for source_text in [
+        "/// -\tItem\n///   ~~~mermaid\n///   A --> B\n///   ~~~\npub fn f() {}\n",
+        "/// Paragraph\n/// 2. Continuation\n///    ~~~mermaid\n///    A --> B\n///    ~~~\npub fn f() {}\n",
+        "/// - Item\n/// ---\n///   ~~~mermaid\n///   A --> B\n///   ~~~\npub fn f() {}\n",
+    ] {
+        let (_, result) = comments::parse_syntax(source(source_text), EDITION, Default::default(), None);
+        assert_eq!(result.records().len(), 1, "{source_text}");
+        let extraction = result.records().next().unwrap();
+        assert_eq!(extraction.text(), "A --> B");
+        assert_eq!(result.index().source().slice(extraction.parts()[0]), Some("A --> B"));
+    }
 }
 
 // @trace 9
