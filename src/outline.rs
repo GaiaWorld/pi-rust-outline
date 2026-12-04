@@ -10,7 +10,9 @@ use std::sync::Arc;
 use ra_ap_syntax::{SourceFile, SyntaxKind};
 
 use crate::source::{SourceSpan, SourceText};
-use crate::syntax::{ParseKey, ParsedFile, RustEdition, SyntaxDiagnostic, SyntaxElement};
+use crate::syntax::{
+    ParseKey, ParsedFile, RustEdition, SyntaxDiagnostic, SyntaxElement, SyntaxLocation,
+};
 
 // 内部设计（internal design）。提取借用同次带类型的树并保存可识别的声明。
 // 源码范围无法校验时保留条目，对应位置返回 None。交出后只持有共享源码、
@@ -299,9 +301,27 @@ impl FileOutline {
     pub fn parse_syntax(&self) -> ParsedFile {
         ParsedFile::parse(Arc::clone(&self.source), self.key.edition)
     }
+
+    // 调用方先核对解析键及源码对象。这里只查与完整语法位置等同的条目。
+    pub(crate) fn node_at_location(&self, location: SyntaxLocation) -> Option<OutlineNode<'_>> {
+        node_at_location_inner(self, location)
+    }
+
+    // 源码范围在实际大纲树中向上找到最小包围条目。
+    pub(crate) fn containing_node(&self, span: SourceSpan) -> Option<OutlineNode<'_>> {
+        containing_node_inner(self, span)
+    }
 }
 
 impl<'a> OutlineNode<'a> {
+    pub(crate) fn file(&self) -> &'a FileOutline {
+        self.outline
+    }
+
+    pub(crate) fn location(&self) -> Option<SyntaxLocation> {
+        outline_location_inner(self)
+    }
+
     // @trace 12
     /// 读取条目的整体源码位置（source span）。不可核验时返回 `None`。
     pub fn span(&self) -> Option<SourceSpan> {

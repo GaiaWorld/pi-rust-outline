@@ -338,6 +338,18 @@ fn byte_range(source: &SourceText, range: TextRange) -> Option<ByteRange> {
     source.span(start, end).map(|_| start..end)
 }
 
+fn node_at_location_inner(_outline: &FileOutline, _location: SyntaxLocation) -> Option<OutlineNode<'_>> {
+    todo!("从大纲索引查找范围和语法角色相同的条目")
+}
+
+fn containing_node_inner(_outline: &FileOutline, _span: SourceSpan) -> Option<OutlineNode<'_>> {
+    todo!("从最近的源码位置按父项核对包围范围")
+}
+
+fn outline_location_inner(_node: &OutlineNode<'_>) -> Option<SyntaxLocation> {
+    todo!("借助已有大纲记录取得确切语法位置")
+}
+
 fn direct_children_inner<'a>(
     outline: &'a FileOutline,
     mut indices: Range<usize>,

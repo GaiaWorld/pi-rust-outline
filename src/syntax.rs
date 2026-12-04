@@ -13,7 +13,7 @@ compile_error!(
 
 use std::sync::Arc;
 
-use ra_ap_syntax::{Parse, SourceFile, SyntaxElement as ParserElement};
+use ra_ap_syntax::{Parse, SourceFile, SyntaxElement as ParserElement, SyntaxKind, SyntaxNode};
 
 use crate::source::{FileVersion, SourceSpan, SourceText};
 
@@ -78,10 +78,33 @@ pub struct ParsedFile {
 /// 视图（view）的生命周期（lifetime）受解析结果的借用约束。请在同一
 /// 线程读取语法元素，并通过同次结果的原文解释位置。
 pub struct SyntaxElement<'a> {
-    // 源码文本（source text）提供当前解析结果的字节坐标与版本。
-    source: &'a SourceText,
+    // 来源同时确定共享原文、Rust 版本和当前字节坐标。
+    parsed: &'a ParsedFile,
     // 语法元素（syntax element）持有上游节点（node）或词元（token）视图。
     element: ParserElement,
+}
+
+// 同源节点的完整位置。范围相同的多层节点由深度及语法种类区分。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SyntaxLocation {
+    pub(crate) span: SourceSpan,
+    pub(crate) depth: usize,
+    pub(crate) kind: SyntaxKind,
+}
+
+impl SyntaxLocation {
+    pub(crate) fn of(source: &SourceText, node: &SyntaxNode) -> Option<Self> {
+        syntax_location_inner(source, node)
+    }
+
+    pub(crate) fn key(self) -> (u32, u32, usize, u16) {
+        (
+            self.span.start_byte(),
+            self.span.end_byte(),
+            self.depth,
+            self.kind as u16,
+        )
+    }
 }
 
 // @trace 5
@@ -138,7 +161,7 @@ impl ParsedFile {
     ///
     /// 空文件同样有文件根，根的源码位置（source span）是空范围。
     pub fn root(&self) -> SyntaxElement<'_> {
-        root_inner(&self.source, &self.tree)
+        root_inner(self, &self.tree)
     }
 
     /// 按上游顺序借用本次解析的语法诊断（syntax diagnostic）。
@@ -155,6 +178,11 @@ impl ParsedFile {
         outline_input_inner(&self.source, &self.tree, &self.diagnostics)
     }
 
+    // 为同源的只读索引（index）提供现有树的根句柄和共享原文。
+    pub(crate) fn shared_input(&self) -> (Arc<SourceText>, SourceFile) {
+        shared_input_inner(&self.source, &self.tree)
+    }
+
     // @trace 8
     // 调用方已核对解析键（parse key）及共享源码文本（source text）的对象身份。
     // 复核非空源码位置（source span），沿包含它的分支下行，到指定层级时检查
@@ -165,7 +193,7 @@ impl ParsedFile {
         depth: usize,
         kind: ra_ap_syntax::SyntaxKind,
     ) -> Option<SyntaxElement<'_>> {
-        node_at_inner(&self.source, &self.tree, span, depth, kind)
+        node_at_inner(self, &self.tree, span, depth, kind)
     }
 }
 
@@ -186,7 +214,7 @@ impl<'a> SyntaxElement<'a> {
     ///
     /// 无法通过原文校验时返回 `None`。合法的零宽位置仍可读取。
     pub fn span(&self) -> Option<SourceSpan> {
-        span_inner(self.source, &self.element)
+        span_inner(self.parsed.source(), &self.element)
     }
 
     /// 按源码顺序遍历直接子元素（children），其中包括节点（node）和词元（token）。
@@ -195,7 +223,16 @@ impl<'a> SyntaxElement<'a> {
     /// 返回空遍历。每个子元素与父元素借用同一份源码文本（source text）。
     /// 遍历在读取父元素的线程内进行。
     pub fn children(&self) -> impl Iterator<Item = SyntaxElement<'a>> + '_ {
-        children_inner(self.source, &self.element)
+        children_inner(self.parsed, &self.element)
+    }
+
+    // 该元素直接借用产生它的解析结果。
+    pub(crate) fn parsed(&self) -> &'a ParsedFile {
+        self.parsed
+    }
+
+    pub(crate) fn location(&self) -> Option<SyntaxLocation> {
+        element_location_inner(self.parsed.source(), &self.element)
     }
 }
 

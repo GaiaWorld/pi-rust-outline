@@ -26,9 +26,9 @@ fn collect_diagnostics_inner(
         .collect()
 }
 
-fn root_inner<'a>(source: &'a SourceText, tree: &Parse<SourceFile>) -> SyntaxElement<'a> {
+fn root_inner<'a>(parsed: &'a ParsedFile, tree: &Parse<SourceFile>) -> SyntaxElement<'a> {
     SyntaxElement {
-        source,
+        parsed,
         element: ParserElement::Node(tree.syntax_node()),
     }
 }
@@ -47,7 +47,7 @@ fn span_inner(source: &SourceText, element: &ParserElement) -> Option<SourceSpan
 }
 
 fn children_inner<'a>(
-    source: &'a SourceText,
+    parsed: &'a ParsedFile,
     element: &ParserElement,
 ) -> impl Iterator<Item = SyntaxElement<'a>> {
     // 节点（node）的上游迭代器（iterator）逐个提供子元素。词元（token）对应空遍历。
@@ -56,7 +56,22 @@ fn children_inner<'a>(
         .map(ra_ap_syntax::SyntaxNode::children_with_tokens)
         .into_iter()
         .flatten()
-        .map(move |element| SyntaxElement { source, element })
+        .map(move |element| SyntaxElement { parsed, element })
+}
+
+fn shared_input_inner(
+    _source: &Arc<SourceText>,
+    _tree: &Parse<SourceFile>,
+) -> (Arc<SourceText>, SourceFile) {
+    todo!("借用原文及同次语法树的共享句柄")
+}
+
+fn syntax_location_inner(_source: &SourceText, _node: &SyntaxNode) -> Option<SyntaxLocation> {
+    todo!("以确切范围、深度和语法种类记录节点")
+}
+
+fn element_location_inner(_source: &SourceText, _element: &ParserElement) -> Option<SyntaxLocation> {
+    todo!("只读取语法节点的确切位置")
 }
 
 fn outline_input_inner(
@@ -77,7 +92,7 @@ fn outline_input_inner(
 }
 
 fn node_at_inner<'a>(
-    source: &'a SourceText,
+    parsed: &'a ParsedFile,
     tree: &Parse<SourceFile>,
     span: SourceSpan,
     depth: usize,
@@ -86,7 +101,7 @@ fn node_at_inner<'a>(
     if span.start_byte() == span.end_byte() {
         return None;
     }
-    source.slice(span)?;
+    parsed.source().slice(span)?;
     let range = ra_ap_syntax::TextRange::new(span.start_byte().into(), span.end_byte().into());
     let mut node = tree.syntax_node();
     if !node.text_range().contains_range(range) {
@@ -99,7 +114,7 @@ fn node_at_inner<'a>(
         node = node.child_or_token_at_range(range)?.into_node()?;
     }
     (node.kind() == kind && node.text_range() == range).then_some(SyntaxElement {
-        source,
+        parsed,
         element: ParserElement::Node(node),
     })
 }

@@ -2,6 +2,8 @@
 #![doc(html_no_source)]
 
 #[cfg(feature = "syntax")]
+pub mod comments;
+#[cfg(feature = "syntax")]
 pub mod directory;
 pub mod inventory;
 #[cfg(feature = "syntax")]
