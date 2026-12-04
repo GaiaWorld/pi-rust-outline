@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use pi_rust_outline::directory::{DirectoryOutline, DirectoryOutlineError};
 use pi_rust_outline::inventory::{FileInventory, InventoryEntry, InventoryLookup, VirtualPath};
@@ -18,7 +18,7 @@ fn path(root_id: u64, relative: &str) -> VirtualPath {
     VirtualPath::new(root_id, relative).expect("测试路径合法")
 }
 
-/// 已知身份的文件条目，可显式覆盖按后缀推定的类别。
+/// 已知身份的文件清单条目（inventory entry），可显式覆盖按后缀推定的类别。
 fn file(root_id: u64, relative: &str, file_id: u64, rust: Option<bool>) -> InventoryEntry {
     InventoryEntry::File {
         path: path(root_id, relative),
@@ -32,7 +32,7 @@ fn inventory(entries: impl IntoIterator<Item = InventoryEntry>) -> Arc<FileInven
     Arc::new(FileInventory::new(entries, []).expect("测试清单合法"))
 }
 
-/// 为单文件状态和错误用例建立已登记且未提交内容的会话。
+/// 为状态与错误用例建立已登记单文件且未提交内容的输入会话（input session）。
 fn one_file() -> (Arc<FileInventory>, SourceSession, VirtualPath) {
     let inventory = inventory([file(0, "src/lib.rs", 0, None)]);
     let session = SourceSession::new(Arc::clone(&inventory), 128);
@@ -44,6 +44,7 @@ fn version(file_id: u64, revision: u64) -> FileVersion {
     FileVersion { file_id, revision }
 }
 
+// @trace 1
 /// 经 `capture`、`roots` 和条目导航核对空清单、多根、先序（preorder）及原条目身份。
 /// 路径中含原始 UTF-8、相似前缀、显式空目录和由祖先补齐的目录。
 #[test]
@@ -121,6 +122,15 @@ fn test_virtual_roots_and_segment_preorder() {
     let leaf = view.node(&path(0, "src/a/leaf.rs")).unwrap();
     assert!(ptr::eq(leaf.parent().unwrap().entry(), ancestor.entry()));
     assert!(ptr::eq(ancestor.parent().unwrap().entry(), src.entry()));
+    let sibling = view.node(&path(0, "src/a.rs")).unwrap();
+    assert!(ptr::eq(sibling.parent().unwrap().entry(), src.entry()));
+    assert_eq!(
+        ancestor
+            .descendants()
+            .map(|node| node.entry().path().relative())
+            .collect::<Vec<_>>(),
+        ["src/a/leaf.rs"],
+    );
     let same_name = view.node(&path(u64::MAX, "src/a/leaf.rs")).unwrap();
     assert_eq!(
         same_name.parent().unwrap().entry().path(),
@@ -142,7 +152,8 @@ fn test_virtual_roots_and_segment_preorder() {
     }
 }
 
-/// 经 `content` 读取五种捕获状态，保留接收进度和两种编码错误的原始偏移。
+// @trace 2
+/// 经 `content` 读取五种文件内容状态（file content status），保留接收进度和两种编码错误的原始偏移。
 /// 显式 Rust 标记允许无后缀的文件，明确排除的文件和目录没有内容。
 #[test]
 fn test_captured_file_content_states() {
@@ -231,7 +242,9 @@ fn test_captured_file_content_states() {
     assert!(Arc::ptr_eq(content.published.unwrap(), &source));
 }
 
-/// `capture` 的结果只借用清单。会话可继续发布并释放，旧视图仍保持原状态和同一大纲。
+// @trace 3
+/// `capture` 的结果只借用清单。输入会话（input session）可继续发布并释放，
+/// 早先捕获的目录大纲（directory outline）仍保留原状态和同一单文件大纲（file outline）。
 #[test]
 fn test_later_publication_preserves_captured_status_and_shared_objects() {
     let (inventory, mut session, file_path) = one_file();
@@ -280,6 +293,7 @@ fn test_later_publication_preserves_captured_status_and_shared_objects() {
     ));
 }
 
+// @trace 4
 /// `file_outline` 逐文件按 Rust 版本（edition）借用原大纲及其语法诊断（syntax diagnostic）。
 /// 输入跨两根且顺序打乱，两种 Rust 版本可共同使用同一份有语法错误的源码。
 #[test]
@@ -333,7 +347,9 @@ fn test_selects_original_outline_by_file_and_edition() {
     assert!(other_item.file_outline(RustEdition::Rust2024).is_none());
 }
 
-/// `capture` 比较清单对象，拒绝内容相等的另一份清单，并在成功对照中验证观察入口。
+// @trace 5
+/// `capture` 比较文件清单（inventory）对象，拒绝内容相等的另一份清单。
+/// 成功对照验证能够观察到调用方的两处迭代操作。
 #[test]
 fn test_checks_inventory_before_starting_outline_input() {
     /// 观察输入被转换为迭代器（iterator）的次数。
@@ -379,12 +395,15 @@ fn test_checks_inventory_before_starting_outline_input() {
         .unwrap();
     assert_eq!(error, DirectoryOutlineError::InventoryMismatch);
     assert_eq!((conversions.get(), advances.get()), (0, 0));
-    assert!(error.to_string().contains("文件清单"));
+    let display = error.to_string();
+    assert!(display.contains("文件清单对象"));
+    assert!(display.contains("不同"));
 
     assert!(DirectoryOutline::capture(&inventory, &session, input()).is_ok());
     assert_eq!((conversions.get(), advances.get()), (1, 1));
 }
 
+// @trace 6
 /// `capture` 对未知文件、显式非 Rust 文件及尚未发布的文件报告原解析键（parse key）。
 #[test]
 fn test_rejects_outline_without_a_published_source() {
@@ -399,11 +418,15 @@ fn test_rejects_outline_without_a_published_source() {
             .err()
             .unwrap();
         assert_eq!(error, DirectoryOutlineError::NoPublishedSource { key });
-        assert!(error.to_string().contains(&format!("{key:?}")));
+        let display = error.to_string();
+        assert!(display.contains("没有已发布源码"));
+        assert!(display.contains(&format!("{key:?}")));
     }
 }
 
-/// `capture` 以源码对象身份核对同源。等字节等解析键的独立文本及旧版均报告当前发布文件版本。
+// @trace 7
+/// `capture` 以源码对象身份核对同源。
+/// 同字节同解析键（parse key）的独立文本及旧版均报告最近发布的文件版本（file version）。
 #[test]
 fn test_rejects_different_source_identity_and_old_revisions() {
     let (inventory, mut session, _) = one_file();
@@ -426,6 +449,9 @@ fn test_rejects_different_source_identity_and_old_revisions() {
     );
     let newer = version(0, 9);
     session.submit(newer, b"mod newer;".to_vec()).unwrap();
+    session
+        .mark_unavailable(version(0, 10), "更新内容暂不可读".to_owned())
+        .unwrap();
     let error = DirectoryOutline::capture(&inventory, &session, [correct])
         .err()
         .unwrap();
@@ -437,13 +463,16 @@ fn test_rejects_different_source_identity_and_old_revisions() {
         }
     );
     let display = error.to_string();
+    assert!(display.contains("源码对象与已发布源码不同"));
     assert!(display.contains("解析键"));
     assert!(display.contains(&format!("{key:?}")));
     assert!(display.contains("已发布文件版本"));
     assert!(display.contains(&format!("{newer:?}")));
 }
 
-/// `capture` 先检查源码再查重复。首个错误后停止读取，已暂存的大纲随本次构造释放。
+// @trace 8
+/// `capture` 先检查源码再查重复解析键（parse key）。首个错误后停止读取，
+/// 已暂存的单文件大纲（file outline）随本次构造释放。
 #[test]
 fn test_rejects_duplicate_and_stops_after_first_error() {
     let (inventory, mut session, file_path) = one_file();
@@ -479,7 +508,11 @@ fn test_rejects_duplicate_and_stops_after_first_error() {
             .unwrap();
         assert_eq!(error, expected);
         assert_eq!(consumed.get(), 2);
-        assert!(error.to_string().contains(&format!("{key:?}")));
+        let display = error.to_string();
+        assert!(display.contains(&format!("{key:?}")));
+        if matches!(expected, DirectoryOutlineError::DuplicateOutline { .. }) {
+            assert!(display.contains("解析键重复"));
+        }
         assert_eq!(Arc::strong_count(&valid), holds);
     }
     let good = DirectoryOutline::capture(&inventory, &session, [Arc::clone(&valid)]).unwrap();
@@ -489,4 +522,53 @@ fn test_rejects_duplicate_and_stops_after_first_error() {
         .file_outline(RustEdition::Rust2021)
         .unwrap();
     assert!(Arc::ptr_eq(actual, &valid));
+}
+
+// @trace 9
+/// `capture` 接收第一份大纲，第二份因无发布源码失败。
+/// 释放调用方的迭代器（iterator）时，第一份大纲的弱引用（weak reference）应已失效。
+#[test]
+fn test_releases_temporary_outlines_before_dropping_input() {
+    /// 迭代器（iterator）移交强引用，释放时借弱引用（weak reference）观察共享对象是否仍存续。
+    struct ObservedDrop<'a> {
+        items: std::array::IntoIter<Arc<FileOutline>, 2>,
+        first: Weak<FileOutline>,
+        alive_on_drop: &'a Cell<Option<bool>>,
+    }
+
+    impl Iterator for ObservedDrop<'_> {
+        type Item = Arc<FileOutline>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            self.items.next()
+        }
+    }
+
+    impl Drop for ObservedDrop<'_> {
+        fn drop(&mut self) {
+            self.alive_on_drop.set(Some(self.first.upgrade().is_some()));
+        }
+    }
+
+    let (inventory, mut session, _) = one_file();
+    let source = session.submit(version(0, 0), b"mod a;".to_vec()).unwrap();
+    let first = Arc::new(FileOutline::parse(source, RustEdition::Rust2021));
+    let reference = Arc::downgrade(&first);
+    let unknown = Arc::new(
+        SourceText::from_bytes(version(u64::MAX, 0), b"mod unknown;".to_vec(), 128).unwrap(),
+    );
+    let second = Arc::new(FileOutline::parse(unknown, RustEdition::Rust2021));
+    let key = second.key();
+    let alive_on_drop = Cell::new(None);
+    let input = ObservedDrop {
+        items: [first, second].into_iter(),
+        first: reference,
+        alive_on_drop: &alive_on_drop,
+    };
+    let result = DirectoryOutline::capture(&inventory, &session, input);
+    assert_eq!(
+        result.err(),
+        Some(DirectoryOutlineError::NoPublishedSource { key })
+    );
+    assert_eq!(alive_on_drop.get(), Some(false));
 }

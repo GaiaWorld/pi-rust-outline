@@ -1,28 +1,30 @@
 use crate::submission::FileContentStatus;
 
+// 排序与二分查找（binary search）共用虚拟路径（virtual path）的比较规则。
+fn compare_virtual_paths(left: &VirtualPath, right: &VirtualPath) -> std::cmp::Ordering {
+    left.root_id().cmp(&right.root_id()).then_with(|| {
+        left.relative()
+            .split_terminator('/')
+            .cmp(right.relative().split_terminator('/'))
+    })
+}
+
 impl<'inventory> DirectoryOutline<'inventory> {
     fn capture_inner(
         inventory: &'inventory FileInventory,
         session: &SourceSession,
         outlines: impl IntoIterator<Item = Arc<FileOutline>>,
     ) -> Result<Self, DirectoryOutlineError> {
-        // 清单身份先于进入调用方的迭代代码。由 test_checks_inventory_before_starting_outline_input 核对。
+        // 先核对文件清单（inventory）身份，再进入调用方的迭代（iteration）代码。
+        // 由 test_checks_inventory_before_starting_outline_input 核对。
         if !std::ptr::eq(inventory, session.inventory()) {
             return Err(DirectoryOutlineError::InventoryMismatch);
         }
 
         let mut entries: Vec<_> = inventory.entries().collect();
-        // 完整路径段作为排序单位，确保 a/leaf.rs 与目录 a 相邻，独立于同级的 a.rs。
-        // node_inner 使用相同顺序，由 test_virtual_roots_and_segment_preorder 核对导航和查找。
-        entries.sort_unstable_by(|left, right| {
-            let left = left.path();
-            let right = right.path();
-            left.root_id().cmp(&right.root_id()).then_with(|| {
-                left.relative()
-                    .split_terminator('/')
-                    .cmp(right.relative().split_terminator('/'))
-            })
-        });
+        // 完整路径段作为排序单位，使目录与所有后代形成连续子树（subtree）。
+        // test_virtual_roots_and_segment_preorder 核对 a/leaf.rs 与 a.rs 的父目录和先序（preorder）。
+        entries.sort_unstable_by(|left, right| compare_virtual_paths(left.path(), right.path()));
 
         let entry_count = entries.len();
         let mut records: Vec<DirectoryRecord<'inventory>> = Vec::with_capacity(entry_count);
@@ -36,7 +38,7 @@ impl<'inventory> DirectoryOutline<'inventory> {
                 .map_or("", |(parent, _)| parent);
             let index = records.len();
 
-            // 先序中的直接父项一定已经记录。退出的每棵子树到当前下标为止，
+            // 先序（preorder）中的直接父项一定已经记录。退出的每棵子树（subtree）到当前下标为止，
             // 留在祖先栈（stack）中的最后一批记录使用整个条目数作为结束位置。
             while let Some(&ancestor) = ancestors.last() {
                 let candidate = records[ancestor].entry.path();
@@ -51,8 +53,8 @@ impl<'inventory> DirectoryOutline<'inventory> {
             let file = match entry {
                 InventoryEntry::File { file_id, .. } if entry.is_rust_source() => {
                     session.content(*file_id).map(|content| {
-                        // 最新状态与最近成功发布独立保存。原因文字归本视图，
-                        // 源码仍为会话发布的同一对象。由 test_captured_file_content_states 核对。
+                        // 捕获的文件内容状态（captured file content status）与最近成功发布独立保存。
+                        // 原因文字归本视图，源码仍为发布的同一对象。由 test_captured_file_content_states 核对。
                         let latest = match content.latest {
                             FileContentStatus::Declared => DirectoryFileStatus::Declared,
                             FileContentStatus::Receiving {
@@ -104,15 +106,21 @@ impl<'inventory> DirectoryOutline<'inventory> {
             ancestors.push(index);
         }
 
+        // 迭代器（iterator）先于暂存视图创建。提前返回时，Rust 按声明逆序释放局部值，
+        // 因此调用方的析构（drop）在暂存视图清理后执行。由 test_releases_temporary_outlines_before_dropping_input 核对。
+        let mut outline_input = outlines.into_iter();
         let mut captured = Self { records, files };
-        // 逐份核对发布、同源与重复。提前返回会释放暂存记录与已取得的共享持有。
-        // test_rejects_duplicate_and_stops_after_first_error 核对停读次序和持有归还。
-        for outline in outlines {
+        for outline in &mut outline_input {
             let key = outline.key();
             let file_index = inventory
                 .path_of(key.version.file_id)
-                .and_then(|path| captured.node(path))
-                .and_then(|node| captured.records[node.index].file)
+                .and_then(|path| {
+                    let index = captured
+                        .records
+                        .binary_search_by(|record| compare_virtual_paths(record.entry.path(), path))
+                        .ok()?;
+                    captured.records[index].file
+                })
                 .ok_or(DirectoryOutlineError::NoPublishedSource { key })?;
             let file = &mut captured.files[file_index];
             let published = file
@@ -149,15 +157,7 @@ impl<'inventory> DirectoryOutline<'inventory> {
     fn node_inner(&self, path: &VirtualPath) -> Option<DirectoryNode<'_>> {
         let index = self
             .records
-            .binary_search_by(|record| {
-                let candidate = record.entry.path();
-                candidate.root_id().cmp(&path.root_id()).then_with(|| {
-                    candidate
-                        .relative()
-                        .split_terminator('/')
-                        .cmp(path.relative().split_terminator('/'))
-                })
-            })
+            .binary_search_by(|record| compare_virtual_paths(record.entry.path(), path))
             .ok()?;
         Some(DirectoryNode {
             outline: self,
@@ -186,7 +186,7 @@ impl<'a> DirectoryNode<'a> {
             if index >= subtree_end {
                 return None;
             }
-            // 跳过子项的整个子树，使迭代只交出直接子项。
+            // 跳过子项的整个子树（subtree），使迭代（iteration）只交出直接子项。
             let current = index;
             index = outline.records[current].subtree_end;
             Some(Self {

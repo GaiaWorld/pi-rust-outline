@@ -268,9 +268,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 目录大纲（directory outline）
 
-在启用 `syntax` 的构建中，`directory::DirectoryOutline::capture` 从同一份文件清单（inventory）及输入会话（input session）捕获目录和文件状态。用 `roots` 和 `node` 找到目录或文件，再用目录大纲条目（directory outline node）的 `parent`、`children`、`descendants` 遍历（traversal）。文件的 `content` 读取捕获时的状态和最近成功发布的源码。
+在启用 `syntax` 的构建中，`directory::DirectoryOutline::capture` 从同一份文件清单（inventory）及输入会话（input session）捕获目录和文件状态。用 `roots` 和 `node` 找到目录或文件，再用目录大纲条目（directory outline node）的 `parent`、`children`、`descendants` 遍历（traversal）。Rust 文件的 `content` 读取捕获时的状态和最近成功发布的源码，目录和其他文件返回 `None`。
 
 可传入空集合先浏览清单。附入单文件大纲（file outline）时，使用会话最近成功发布的同一份源码对象创建大纲。每个文件可提供不同 Rust 版本（edition）的各一份，`file_outline` 借用所选的原大纲。
+
+清单对象不同会在开始迭代（iteration）前返回 `DirectoryOutlineError::InventoryMismatch`。大纲缺少已发布源码、源码对象不同或解析键（parse key）重复时，分别返回 `NoPublishedSource`、`SourceMismatch` 或 `DuplicateOutline`。调用方可按错误修正输入后重新捕获。
 
 ```rust
 # #[cfg(feature = "syntax")]
