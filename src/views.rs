@@ -260,6 +260,16 @@ impl SyntaxDetail {
 ///
 /// 根的深度为零。词元作为根时只有它自己。迭代器（iterator）和语法元素在
 /// 同一线程使用，并借用取得原元素的解析结果。
+///
+/// ```compile_fail
+/// use pi_rust_outline::syntax::ParsedFile;
+/// use pi_rust_outline::views::syntax_walk;
+///
+/// fn require_send<T: Send>(_: T) {}
+/// fn try_move(file: &ParsedFile) {
+///     require_send(syntax_walk(file.root()));
+/// }
+/// ```
 pub fn syntax_walk(
     root: SyntaxElement<'_>,
 ) -> impl Iterator<Item = (usize, SyntaxElement<'_>)> + '_ {
@@ -275,7 +285,9 @@ impl<I: Iterator> Pages<I> {
 
     /// 最多读取 `limit` 个元素。在取得下个元素前可由同步回调请求停止。
     ///
-    /// 已读元素随本页返回。页满后不预读下一页。原迭代器完成后始终返回完成。
+    /// 已读元素随本页返回。页满后不预读下一页。确认完成后始终返回完成。
+    /// 确认完成前，先调用停止回调，再查询原迭代器是否有下一个元素。
+    /// 已完成的页不再执行回调。
     /// 回调、原迭代器的恐慌（panic）及资源耗尽沿实际类型和构建配置。
     pub fn next_page(
         &mut self,
