@@ -390,7 +390,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 启用 `syntax`，并使用上文所需的同步释放（synchronous drop）和追踪（tracing）配置。`comments::parse_syntax`、`parse_outline` 或 `parse_views` 可在生成选定视图时同步提取同一份注释结果。读取已有语法树可使用 `CommentIndex::from_syntax`，按需从大纲重新读取可用 `CommentIndex::from_outline`。
 
-默认提取 `//@to_design` 的同行正文和 Rust 文档注释中显式闭合的 Mermaid 代码块。通过 `CommentOptions` 设置内置规则和资源预算（budget），通过可选 Rust 闭包（closure）提交自定义提取、诊断或停止请求。注释不合格时仍可读取原文和原因。只有通过 Rust 检查的组才交给回调（callback）。
+默认提取 `//@to_design` 的同行正文和 Rust 文档注释中显式闭合的顶层 Mermaid 围栏（fenced code block）。通过 `CommentOptions` 设置内置规则和资源预算（budget），通过可选 Rust 闭包（closure）处理嵌套文档或其它格式，并提交自定义提取、诊断或停止请求。注释不合格时仍可读取原文和原因。只有通过 Rust 检查的组才交给回调（callback）。
 
 ```rust
 # #[cfg(feature = "syntax")]
