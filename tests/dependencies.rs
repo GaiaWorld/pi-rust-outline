@@ -360,6 +360,14 @@ fn test_invalid_and_conflicting_inputs_never_publish_partial_evidence() {
         ("pkg::expand!(", "pkg::expand!("),
         ("pkg::expand!([) ]);", "pkg::expand!([)"),
         ("pkg::expand!()", "pkg::expand!()"),
+        ("#[ext::attr = ] struct S;", "#[ext::attr"),
+        ("#[unsafe(ext::attr] struct S;", "#[unsafe"),
+        ("#[cfg_attr(has_feature, ext::attr) struct S;", "ext::attr"),
+        ("#[cfg_attr(has_feature, ext::attr] struct S;", "ext::attr"),
+        (
+            "#[cfg_attr(has_feature ext::attr, keep)] struct S;",
+            "ext::attr",
+        ),
         ("fn f() { <Ty as >::get(); }", "<Ty as >::get"),
         (
             "fn f() { <Ty as dep::Trait::>::get(); }",
@@ -375,6 +383,36 @@ fn test_invalid_and_conflicting_inputs_never_publish_partial_evidence() {
             .unwrap();
         assert!(candidate.recovered(), "{text}: {}", raw(candidate));
     }
+
+    let valid = ParsedFile::parse(
+        make_source(
+            4,
+            "#[cfg_attr(has_feature, ext::attr, allow(dead_code))] struct S;",
+        ),
+        EDITION,
+    );
+    let valid = FileReferences::from_syntax(&valid);
+    let attr = valid
+        .references()
+        .find(|entry| raw(*entry) == "ext::attr")
+        .unwrap();
+    assert_eq!(attr.kind(), ReferenceKind::AttributePath);
+    assert!(!attr.recovered());
+    let nested = ParsedFile::parse(
+        make_source(
+            5,
+            "#[cfg_attr(all(), unsafe(no_mangle))] pub extern \"C\" fn f() {}",
+        ),
+        RustEdition::Rust2024,
+    );
+    assert!(nested.diagnostics().is_empty());
+    let nested = FileReferences::from_syntax(&nested);
+    let attr = nested
+        .references()
+        .find(|entry| raw(*entry) == "unsafe(no_mangle)")
+        .unwrap();
+    assert_eq!(parts(attr), ["no_mangle"]);
+    assert!(!attr.recovered());
 
     let text = "mod inner { use pkg::Thing; }\nuse broken::;\n";
     let (inventory, session) = capture_input(&[(1, "lib.rs", text)]);

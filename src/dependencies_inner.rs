@@ -143,6 +143,11 @@ fn collect_references(
         match node.kind() {
             SyntaxKind::ERROR => scope.recovered = true,
             SyntaxKind::USE_TREE_LIST => scope.recovered |= !complete_use_group(&node),
+            SyntaxKind::ATTR => {
+                scope.recovered |=
+                    ast::Attr::cast(node.clone()).is_none_or(|attr| attr.r_brack_token().is_none());
+            }
+            SyntaxKind::CFG_ATTR_META => scope.recovered |= !complete_cfg_attr(&node),
             SyntaxKind::BLOCK_EXPR => scope.block = span_at(&source, base, node.text_range()),
             SyntaxKind::ITEM_LIST
                 if node
@@ -242,11 +247,13 @@ fn reference_parts(
         SyntaxKind::ATTR => {
             let attr = ast::Attr::cast(node.clone())?;
             let mut path = single_path(source, base, Some(attr.path()?));
-            path.incomplete |=
-                attr.r_brack_token().is_none() || !token_trees_complete(attr.syntax());
+            path.incomplete |= !complete_attribute_payload(attr.syntax());
             (ReferenceKind::AttributePath, path)
         }
-        SyntaxKind::PATH_META | SyntaxKind::KEY_VALUE_META | SyntaxKind::TOKEN_TREE_META => {
+        SyntaxKind::PATH_META
+        | SyntaxKind::KEY_VALUE_META
+        | SyntaxKind::TOKEN_TREE_META
+        | SyntaxKind::UNSAFE_META => {
             let parent = node.parent()?;
             // 条件属性内已有独立语法角色的条目可以定位。普通属性用整个 ATTR 作锚。
             if !matches!(parent.kind(), SyntaxKind::CFG_ATTR_META) {
@@ -254,7 +261,7 @@ fn reference_parts(
             }
             let meta = ast::Meta::cast(node.clone())?;
             let mut path = single_path(source, base, Some(meta.path()?));
-            path.incomplete |= !token_trees_complete(&node);
+            path.incomplete |= !complete_attribute_payload(node);
             (ReferenceKind::AttributePath, path)
         }
         SyntaxKind::MACRO_CALL => {
@@ -390,6 +397,36 @@ fn token_trees_complete(node: &SyntaxNode) -> bool {
             node.kind() != SyntaxKind::ERROR
         }
     })
+}
+
+fn complete_cfg_attr(node: &SyntaxNode) -> bool {
+    let Some(attribute) = ast::CfgAttrMeta::cast(node.clone()) else {
+        return false;
+    };
+    let Some(predicate) = attribute.cfg_predicate() else {
+        return false;
+    };
+    if attribute.r_paren_token().is_none() || !token_trees_complete(predicate.syntax()) {
+        return false;
+    }
+    // 条件之后必须有逗号。后续属性之间的逗号不能替代该分隔符。
+    let end = predicate.syntax().text_range().end();
+    node.children_with_tokens()
+        .find(|child| child.text_range().start() >= end && !child.kind().is_trivia())
+        .is_some_and(|child| child.kind() == T![,])
+}
+
+fn complete_attribute_payload(node: &SyntaxNode) -> bool {
+    token_trees_complete(node)
+        && node.descendants().all(|node| match node.kind() {
+            SyntaxKind::KEY_VALUE_META => {
+                ast::KeyValueMeta::cast(node).is_some_and(|meta| meta.expr().is_some())
+            }
+            SyntaxKind::UNSAFE_META => {
+                ast::UnsafeMeta::cast(node).is_some_and(|meta| meta.r_paren_token().is_some())
+            }
+            _ => true,
+        })
 }
 
 fn single_path(source: &SourceText, base: u32, path: Option<ast::Path>) -> PathParts {

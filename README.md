@@ -481,7 +481,8 @@ fn count_confirmed<'a>(
         bindings: &bindings,
         ..DependencyFacts::default()
     })?;
-    Ok(deps.references_to(module, external)?.count())
+    let count = deps.references_to(module, external)?.count();
+    Ok(count)
 }
 # let _ = count_confirmed;
 # }
