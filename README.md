@@ -12,7 +12,7 @@
 
 ## Cargo 功能开关（feature）
 
-默认构建提供文件清单（inventory）、源码输入和文件内容提交（file content submission）。启用 `syntax` 功能开关（feature）可使用单文件解析（single-file parsing）和单文件大纲（file outline），依赖固定版 `ra_ap_syntax 0.0.369`。同一功能开关也提供目录大纲（directory outline）的接口（API）预览。解析器（parser）要求 Rust 1.98 或更高版本。
+默认构建提供文件清单（inventory）、源码输入和文件内容提交（file content submission）。启用 `syntax` 功能开关（feature）可使用单文件解析（single-file parsing）、单文件大纲（file outline）和目录大纲（directory outline），依赖固定版 `ra_ap_syntax 0.0.369`。解析器（parser）要求 Rust 1.98 或更高版本。
 
 启用 `syntax` 时，在最终应用的 `Cargo.toml` 中使用以下配置。
 
@@ -268,11 +268,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 目录大纲（directory outline）
 
-在启用 `syntax` 的构建中，`directory::DirectoryOutline::capture` 从同一份文件清单（inventory）及输入会话（input session）捕获目录和文件状态。调用方可以给同一个文件附入不同 Rust 版本（edition）的单文件大纲（file outline）。用 `roots` 和 `node` 找到目录或文件，再用节点的 `parent`、`children`、`descendants` 遍历（traversal）。文件的 `content` 读取捕获时的状态和最近成功源码，`file_outline` 借用共享的同源大纲。
+在启用 `syntax` 的构建中，`directory::DirectoryOutline::capture` 从同一份文件清单（inventory）及输入会话（input session）捕获目录和文件状态。用 `roots` 和 `node` 找到目录或文件，再用目录大纲条目（directory outline node）的 `parent`、`children`、`descendants` 遍历（traversal）。文件的 `content` 读取捕获时的状态和最近成功发布的源码。
 
-本节为接口（API）预览，示例用于编译检查。调用构造、直接查询及错误显示会触发未实现占位并恐慌（panic）。`roots`、`children` 和 `descendants` 在首次推进迭代器（iterator）时触发占位。
+可传入空集合先浏览清单。附入单文件大纲（file outline）时，使用会话最近成功发布的同一份源码对象创建大纲。每个文件可提供不同 Rust 版本（edition）的各一份，`file_outline` 借用所选的原大纲。
 
-```rust,no_run
+```rust
 # #[cfg(feature = "syntax")]
 use std::sync::Arc;
 

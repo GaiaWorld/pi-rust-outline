@@ -3,8 +3,6 @@
 //! 目录大纲（directory outline）记录捕获时的文件内容状态（file content status），
 //! 可查看同一份最近成功发布的源码和调用方提供的同源单文件大纲。
 //! 本模块通过 `syntax` 功能开关（feature）公开，构建条件见库级文档。
-//! 当前为接口预览。调用构造、直接查询及错误显示会触发未实现占位并恐慌（panic）。
-//! `roots`、`children` 和 `descendants` 在首次推进迭代器（iterator）时触发占位。
 
 use std::fmt;
 use std::sync::Arc;
