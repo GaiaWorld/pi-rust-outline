@@ -1,0 +1,516 @@
+//! 可替换编解码器（codec）和五类只读结果的便携档案（archive）。
+
+use crate::comments::{CommentExtraction, CommentIndex};
+use crate::dependencies::CrateDependencies;
+use crate::diff::{OutlineDiff, SyntaxDiff};
+use crate::directory::DirectoryOutline;
+use crate::module_tree::ModuleTree;
+use crate::outline::{FileOutline, OutlineNode};
+use crate::syntax::{ParsedFile, RustEdition, SyntaxElement};
+use std::sync::Arc;
+use std::{fmt, io};
+
+// @trace 1
+/// 当前便携档案（archive）的格式版本。
+pub const ARCHIVE_VERSION: u32 = 1;
+
+/// 本库接受的档案类别（archive kind）。
+#[cfg_attr(
+    feature = "json",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ArchiveKind {
+    /// 具体语法树（CST）。
+    Syntax,
+    /// 文件、目录或逻辑模块的大纲。
+    Outline,
+    /// 两份语法结果的比较。
+    SyntaxDiff,
+    /// 两份大纲结果的比较。
+    OutlineDiff,
+    /// 结构化注释提取（comment extraction）。
+    CommentExtraction,
+}
+
+// @trace 2
+/// 从已经取得的结果中明确选择要保存的内容。
+#[non_exhaustive]
+pub enum ArchiveInput<'a> {
+    /// 选择语法节点或词元，包含其子项和适用诊断。
+    Syntax(SyntaxElement<'a>),
+    /// 单文件大纲和该次诊断。
+    FileOutline(&'a FileOutline),
+    /// 目录捕获和已有的单文件大纲。
+    Directory {
+        /// 原目录大纲。
+        directory: &'a DirectoryOutline<'a>,
+        /// 从捕获读取大纲所用的 Rust 版本。
+        edition: RustEdition,
+    },
+    /// 逻辑模块树的关系、原声明及可选外部库证据。
+    Modules {
+        /// 原逻辑模块树。
+        tree: &'a ModuleTree<'a>,
+        /// 可选的同树证据。
+        dependencies: Option<&'a CrateDependencies<'a>>,
+    },
+    /// 语法比较及独立的两端身份。
+    SyntaxDiff(&'a SyntaxDiff<'a>),
+    /// 大纲比较及独立的两端身份。
+    OutlineDiff(&'a OutlineDiff<'a>),
+    /// 注释提取、相关原文和归属证据。
+    CommentExtraction(&'a CommentExtraction),
+}
+
+/// 一次操作允许的输入、输出和档案规模。零值有效。
+///
+/// 回读先限制编码字节数，再调用编解码器（codec）。条目和文本限额用于检查返回的
+/// 档案（archive）。编解码器在返回前的内存分配由其实现负责。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ArchiveLimits {
+    /// 由编解码器（codec）接收或产生的编码字节数上限。
+    pub encoded_bytes: u32,
+    /// 档案（archive）的文件、记录、字段及重复字段成员总数上限。
+    pub entries: u32,
+    /// 包含原文的独立文本总字节数上限。
+    pub text_bytes: u64,
+}
+
+impl Default for ArchiveLimits {
+    fn default() -> Self {
+        Self {
+            encoded_bytes: 64 * 1024 * 1024,
+            entries: 250_000,
+            text_bytes: 32 * 1024 * 1024,
+        }
+    }
+}
+
+/// 最先超过的档案预算（archive limit）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ArchiveLimit {
+    /// 编解码调用的原始字节数。
+    EncodedBytes,
+    /// 档案内的实际对象和成员数。
+    Entries,
+    /// 完整保存的文本字节数。
+    TextBytes,
+}
+
+/// 不能构造、验证或绑定档案的原因。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ArchiveError {
+    /// 当前库未支持此格式版本。
+    Version(u32),
+    /// 回读类别与调用方明确期望的类别不一致。
+    Kind(ArchiveKind),
+    /// 此表项的文件身份、路径或 Rust 版本无效。
+    File(u32),
+    /// 此记录的所属类别、层级、关联或源码位置无效。
+    Record(u32),
+    /// 提供的视图与相应文件的版本、规则或原文字节不同。
+    Source(u32),
+    /// 此记录的注释身份或实际归属与已有索引（index）的证据不符。
+    Association(u32),
+    /// 该记录归属的语法节点在给出的大纲中没有投影（projection）。
+    Projection(u32),
+    /// 外部依赖证据属于其它逻辑模块树。
+    Dependencies,
+    /// 此操作超出明确的资源上限。
+    Limit(ArchiveLimit),
+}
+
+/// 操作中的档案错误或编解码器（codec）本身的错误。
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum CodecError<E> {
+    /// 档案（archive）和本次操作的校验错误。
+    Archive(ArchiveError),
+    /// 由注入的编解码器产生的原始错误。
+    Codec(E),
+}
+
+// @trace 3
+/// 便携虚拟路径（virtual path）。
+#[cfg_attr(
+    feature = "json",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArchivePath {
+    /// 规范十进制字符串形式的 u64 虚拟根标识。
+    pub root_id: String,
+    /// 相对原拼写，空字符串表示虚拟根。
+    pub relative: String,
+}
+
+/// 已知文件身份与可用的完整原文。
+#[cfg_attr(
+    feature = "json",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArchiveFile {
+    /// 规范十进制字符串形式的 u64 文件标识。
+    pub file_id: String,
+    /// 规范十进制字符串形式的 u64 修订号。
+    pub revision: String,
+    /// 已知 Rust 版本（edition），使用 2015、2018、2021 或 2024。
+    pub edition: Option<u32>,
+    /// 有路径证据时保留其完整虚拟身份。
+    pub path: Option<ArchivePath>,
+    /// 原始 UTF-8 文本。比较端只公开位置时此项为空。
+    pub text: Option<String>,
+}
+
+/// 指向档案文件表的半开字节范围。存在原文时可核验 UTF-8 边界。
+#[cfg_attr(
+    feature = "json",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ArchiveSpan {
+    /// 文件表的下标。
+    pub file: u32,
+    /// 原始开始字节，包含。
+    pub start: u32,
+    /// 原始末尾字节，不包含。
+    pub end: u32,
+}
+
+/// 可在匹配语法或大纲视图核验的原归属位置。
+#[cfg_attr(
+    feature = "json",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArchiveAnchor {
+    /// 原归属节点的完整源码区间。
+    pub span: ArchiveSpan,
+    /// 从该文件语法根计算的绝对深度。
+    pub depth: u32,
+    /// 固定解析器的种类名称。
+    pub syntax_kind: String,
+    /// 已有归属规则的证据类型。
+    pub ownership: String,
+}
+
+/// 独立于解析器内部枚举号的档案记录角色。
+#[cfg_attr(
+    feature = "json",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum RecordKind {
+    /// 具体语法树节点（syntax node）。
+    SyntaxNode,
+    /// 具体语法树词元（syntax token）。
+    SyntaxToken,
+    /// 大纲条目，包含声明或物理容器。
+    OutlineNode,
+    /// 虚拟目录。
+    Directory,
+    /// 原文件或捕获文件。
+    File,
+    /// 逻辑模块实例。
+    Module,
+    /// 已确认外部库。
+    Dependency,
+    /// 一个逻辑模块的路径候选（path candidate）。
+    ModuleCandidate,
+    /// 语法或自定义诊断。
+    Diagnostic,
+    /// 一组比较及完成状态。
+    Diff,
+    /// 比较的一侧。
+    Side,
+    /// 一条差异（change）。
+    Change,
+    /// 一条变化的关联实体。
+    Subject,
+    /// 不能确认变化的原因和候选。
+    Uncertain,
+    /// 请求或实际模块路径中的一段。
+    PathStep,
+    /// 实际构建上下文。
+    Build,
+    /// 已有配置项。
+    Cfg,
+    /// 由宿主提供的模块路径映射。
+    PathMapping,
+    /// 一次注释提取及其总体状态。
+    Extraction,
+    /// 一条结构化提取结果。
+    Extracted,
+    /// 实际注释词元（comment token）。
+    Comment,
+    /// 一个原注释组的运行结果。
+    CommentRun,
+}
+
+/// 稳定类型的档案字段值。位置始终指向本档案的原文表。
+#[cfg_attr(
+    feature = "json",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(
+        tag = "type",
+        content = "value",
+        rename_all = "snake_case",
+        deny_unknown_fields
+    )
+)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ArchiveValue {
+    /// 文字数据。
+    Text(String),
+    /// 规范十进制字符串保存的 u64 值。
+    Id(String),
+    /// 真值。
+    Flag(bool),
+    /// 32 位无符号计数或长度。
+    Count(u32),
+    /// 一处位置。
+    Span(ArchiveSpan),
+    /// 有序的位置集合。
+    Spans(Vec<ArchiveSpan>),
+    /// 有序的文本集合。
+    Texts(Vec<String>),
+    /// 可验证的虚拟路径。
+    Path(ArchivePath),
+    /// 按名称保存的调用方字段。
+    Pairs(Vec<(String, String)>),
+    /// 本档案中另一个记录的下标。
+    Record(u32),
+    /// 本档案中一个文件的下标。
+    File(u32),
+}
+
+/// 单条记录的具名字段。每条记录内的名称唯一。
+#[cfg_attr(
+    feature = "json",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArchiveField {
+    /// 字段的稳定名称。
+    pub name: String,
+    /// 字段的已知类型和值。
+    pub value: ArchiveValue,
+}
+
+/// 一条可独立遍历的记录。
+#[cfg_attr(
+    feature = "json",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArchiveRecord {
+    /// 上级记录，位于本记录前。根记录为空。
+    pub parent: Option<u32>,
+    /// 记录在该视图中的角色。
+    pub kind: RecordKind,
+    /// 语法种类、声明类型、变化状态或其它明确的文本种类。
+    pub type_name: String,
+    /// 可读取的原名称。匿名实体保留空值。
+    pub name: Option<String>,
+    /// 该记录主要对应的原文区间。
+    pub span: Option<ArchiveSpan>,
+    /// 注释及提取记录已有的归属证据。
+    pub owner: Option<ArchiveAnchor>,
+    /// 本角色提供的结构字段。
+    pub fields: Vec<ArchiveField>,
+}
+
+/// 可直接传给其它编解码器的档案（archive）。
+#[cfg_attr(
+    feature = "json",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Archive {
+    /// 格式版本。
+    pub version: u32,
+    /// 原结果类别。
+    pub kind: ArchiveKind,
+    /// 原文表。各记录通过本表下标区分来源。
+    pub files: Vec<ArchiveFile>,
+    /// 确定顺序的平坦记录。
+    pub records: Vec<ArchiveRecord>,
+}
+
+// @trace 4
+/// 可由调用方实现的线程安全编解码特征（codec trait）。
+///
+/// 实例通过 Arc 注入并可被并发同步调用。错误由实现返回。库在调用前和交付后按本次预算
+/// 检查档案。解码前只检查编码字节数。实现负责自身资源用法及通过输出写入器报告错误。
+pub trait Codec: Send + Sync {
+    /// 实现自己的可读取错误类型。
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// 把已经校验的档案写出。写入器按完整编码的字节数限制输出。
+    fn encode(&self, archive: &Archive, output: &mut dyn io::Write) -> Result<(), Self::Error>;
+
+    /// 从一份完整编码得到独立数据。返回后仍由库核对档案合同。
+    fn decode(&self, input: &[u8]) -> Result<Archive, Self::Error>;
+}
+
+/// 持有同一个实际编解码器（codec）和固定预算的操作入口。
+pub struct Serializer<C> {
+    codec: Arc<C>,
+    limits: ArchiveLimits,
+}
+
+/// 对指定的原文及视图完成一次核验后的借用。
+pub struct ArchiveBinding<'a, T> {
+    archive: &'a Archive,
+    file: u32,
+    view: &'a T,
+    index: &'a CommentIndex,
+}
+
+/// 可选的 UTF-8 JSON 默认编解码器（default JSON codec）。
+#[cfg(feature = "json")]
+#[derive(Default)]
+pub struct JsonCodec;
+
+// 内部设计（internal design）。
+// 从实际选择取得原文和记录。档案在输入输出两端都检查版本、层级、范围和资源。
+// 注释归属先核对整份原文及 Rust 版本，再以实际注释及其归属确认档案（archive）的定位证据。
+// 编解码借用一个共享对象，同步执行，输出写入器按本次预算接受字节。
+
+impl<C: Codec> Serializer<C> {
+    // @trace 5
+    /// 使用调用方提供的编解码器及限额。
+    pub fn new(codec: Arc<C>, limits: ArchiveLimits) -> Self {
+        Self { codec, limits }
+    }
+
+    /// 借用构建时提供的实际共享实例。
+    pub fn codec(&self) -> &Arc<C> {
+        &self.codec
+    }
+
+    /// 从真实视图读取一份独立档案。
+    pub fn capture(&self, input: ArchiveInput<'_>) -> Result<Archive, ArchiveError> {
+        self.capture_inner(input)
+    }
+
+    /// 校验档案并以同一实例编码。只有完整成功时交出字节。
+    pub fn encode(&self, archive: &Archive) -> Result<Vec<u8>, CodecError<C::Error>> {
+        self.encode_inner(archive)
+    }
+
+    /// 限制输入长度，解码后校验格式、结构、范围及可选预期类别。
+    pub fn decode(
+        &self,
+        input: &[u8],
+        expected: Option<ArchiveKind>,
+    ) -> Result<Archive, CodecError<C::Error>> {
+        self.decode_inner(input, expected)
+    }
+}
+
+impl<C> Clone for Serializer<C> {
+    fn clone(&self) -> Self {
+        Self {
+            codec: Arc::clone(&self.codec),
+            limits: self.limits,
+        }
+    }
+}
+
+impl Archive {
+    // @trace 6
+    /// 从指定文件表位置借用合法的 UTF-8 半开区间。只有位置证据时返回空。
+    pub fn source_text(&self, span: ArchiveSpan) -> Option<&str> {
+        self.source_text_inner(span)
+    }
+
+    /// 核对注释档案（comment archive）的文件身份、Rust 版本和完整原文字节。
+    /// 索引（index）须来自该语法结果使用的同一份原文。绑定和查询不解析源码或运行回调。
+    pub fn bind_syntax<'a>(
+        &'a self,
+        file: u32,
+        parsed: &'a ParsedFile,
+        index: &'a CommentIndex,
+    ) -> Result<ArchiveBinding<'a, ParsedFile>, ArchiveError> {
+        self.bind_syntax_inner(file, parsed, index)
+    }
+
+    /// 核对注释档案（comment archive）的文件身份、Rust 版本和完整原文字节。
+    /// 索引（index）须来自该大纲使用的同一份原文。绑定和查询不解析源码或运行回调。
+    pub fn bind_outline<'a>(
+        &'a self,
+        file: u32,
+        outline: &'a FileOutline,
+        index: &'a CommentIndex,
+    ) -> Result<ArchiveBinding<'a, FileOutline>, ArchiveError> {
+        self.bind_outline_inner(file, outline, index)
+    }
+}
+
+impl<'a> ArchiveBinding<'a, ParsedFile> {
+    /// 从注释记录或提取记录定位真实语法归属。确实无归属时返回 `Ok(None)`。
+    /// 记录无效或证据不符时返回错误。
+    pub fn owner(&self, record: u32) -> Result<Option<SyntaxElement<'a>>, ArchiveError> {
+        self.syntax_owner_inner(record)
+    }
+}
+
+impl<'a> ArchiveBinding<'a, FileOutline> {
+    /// 从注释记录或提取记录定位实际大纲投影（outline projection）。
+    /// 确实无归属时返回 `Ok(None)`。已核归属缺少投影时返回 `ArchiveError::Projection`。
+    pub fn owner(&self, record: u32) -> Result<Option<OutlineNode<'a>>, ArchiveError> {
+        self.outline_owner_inner(record)
+    }
+}
+
+impl fmt::Display for ArchiveError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_inner(formatter)
+    }
+}
+
+impl std::error::Error for ArchiveError {}
+
+impl<E: fmt::Display> fmt::Display for CodecError<E> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_inner(formatter)
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for CodecError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source_inner()
+    }
+}
+
+#[cfg(feature = "json")]
+impl Codec for JsonCodec {
+    type Error = serde_json::Error;
+
+    fn encode(&self, archive: &Archive, output: &mut dyn io::Write) -> Result<(), Self::Error> {
+        json_encode_inner(archive, output)
+    }
+
+    fn decode(&self, input: &[u8]) -> Result<Archive, Self::Error> {
+        json_decode_inner(input)
+    }
+}
+
+include!("serialization_inner.rs");

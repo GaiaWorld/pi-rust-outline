@@ -16,6 +16,8 @@ pub mod inventory;
 pub mod module_tree;
 #[cfg(feature = "syntax")]
 pub mod outline;
+#[cfg(feature = "syntax")]
+pub mod serialization;
 pub mod source;
 pub mod submission;
 #[cfg(feature = "syntax")]

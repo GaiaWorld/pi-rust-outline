@@ -558,3 +558,33 @@ assert_eq!(diagram.limit(), None);
 # }
 # }
 ```
+
+## 保存与读取档案（archive）
+
+启用 `syntax` 后，`serialization::Serializer` 可以保存语法树、大纲、各自的比较结果和结构化注释提取。构造时传入一个共享的编解码器（codec）。启用 `json` 可用 `JsonCodec` 读写 UTF-8 JSON。原位置以 UTF-8 字节表示，64 位标识和修订号采用十进制字符串。调用 `Archive::bind_syntax` 或 `Archive::bind_outline` 时传入实际视图和同源的注释索引（comment index），再用 `owner` 定位归属。无归属时得到 `Ok(None)`，已有归属而缺少大纲条目时得到 `ArchiveError::Projection`。
+
+此示例处于骨架验证阶段，仅编译。
+
+```rust,no_run
+# fn main() {
+# #[cfg(feature = "json")]
+# {
+use pi_rust_outline::serialization::{
+    ArchiveInput, ArchiveKind, ArchiveLimits, JsonCodec, Serializer,
+};
+use pi_rust_outline::source::{FileVersion, SourceText};
+use pi_rust_outline::syntax::{ParsedFile, RustEdition};
+use std::sync::Arc;
+
+let source = SourceText::from_bytes(
+    FileVersion { file_id: u64::MAX, revision: 1 }, b"pub fn run() {}".to_vec(), 1024,
+).unwrap();
+let parsed = ParsedFile::parse(Arc::new(source), RustEdition::Rust2021);
+let serializer = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+let archive = serializer.capture(ArchiveInput::Syntax(parsed.root())).unwrap();
+let bytes = serializer.encode(&archive).unwrap();
+let decoded = serializer.decode(&bytes, Some(ArchiveKind::Syntax)).unwrap();
+assert_eq!(decoded.files[0].file_id, u64::MAX.to_string());
+# }
+# }
+```

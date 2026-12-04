@@ -11,10 +11,15 @@ include = ["/src/**", "/tests/source.rs", "/README.md", "/LICENSE"]
 # 单文件解析（single-file parsing）。
 syntax = ["dep:ra_ap_syntax", "dep:ra-ap-rustc_lexer", "dep:unicode-normalization", "dep:pulldown-cmark"]
 
+# JSON 编解码器（codec）。
+json = ["syntax", "dep:serde", "dep:serde_json"]
+
 [dependencies]
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 ra-ap-rustc_lexer = { version = "0.180", optional = true }
 ra_ap_syntax = { version = "=0.0.369", optional = true }
+serde = { version = "1.0", features = ["derive"], optional = true }
+serde_json = { version = "1.0", optional = true }
 unicode-normalization = { version = "0.1", default-features = false, optional = true }
 
 [lints.rust]

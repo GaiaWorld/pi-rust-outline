@@ -471,6 +471,11 @@ impl<'a> Comment<'a> {
 }
 
 impl CommentOwner<'_> {
+    // 档案（archive）保留已有归属的精确位置。所属原文由同次索引提供。
+    pub(crate) fn archive_location(&self) -> SyntaxLocation {
+        self.location
+    }
+
     /// 读取归属证据。
     pub fn ownership(&self) -> CommentOwnership {
         self.ownership
