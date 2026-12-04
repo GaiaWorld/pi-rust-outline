@@ -585,12 +585,14 @@ fn test_explicit_cross_root_mappings_and_candidate_deduplication() {
         #[path = "../unknown.rs"] mod needs;
         #[path = "outside"] mod out;
         #[path = "outside"] mod out_inline { mod unused {} }
+        #[path = "mapped-dir"] mod in_inline { mod inline_child; }
         #[path = "nul\0.rs"] mod invalid;
         mod clash;
     "#,
     );
     publish(&mut input, 2, 0, "mod leaf;");
     publish(&mut input, 3, 0, "");
+    let mapped_dir = VirtualPath::new(7, "data").unwrap();
     let mappings = [
         ModulePathMapping {
             base: &base,
@@ -601,6 +603,16 @@ fn test_explicit_cross_root_mappings_and_candidate_deduplication() {
             base: &base,
             requested: "outside",
             path: &outside,
+        },
+        ModulePathMapping {
+            base: &base,
+            requested: "mapped-dir",
+            path: &mapped_dir,
+        },
+        ModulePathMapping {
+            base: &mapped_dir,
+            requested: "inline_child.rs",
+            path: &nested,
         },
         ModulePathMapping {
             base: &base,
@@ -641,6 +653,15 @@ fn test_explicit_cross_root_mappings_and_candidate_deduplication() {
     assert_eq!(out_inline.resolution(), ModuleResolution::OutsideRoots);
     assert!(out_inline.definition().is_some());
     assert!(out_inline.children().next().is_none());
+    let in_inline = module(&tree, "in_inline");
+    assert_eq!(in_inline.resolution(), ModuleResolution::Resolved);
+    assert_eq!(
+        in_inline.candidates().next().unwrap().path,
+        Some(&mapped_dir)
+    );
+    let inline_child = in_inline.children().next().unwrap();
+    assert_eq!(inline_child.name(), module(&tree, "inline_child").name());
+    assert_eq!(inline_child.definition().unwrap().path, &nested);
     assert_eq!(
         module(&tree, "invalid").resolution(),
         ModuleResolution::InvalidPath
@@ -1049,6 +1070,8 @@ fn test_rejects_literal_suffixes_and_proves_inline_inactivity() {
         r#"
         #[path = "works.rs"bad] mod bad_path;
         #[cfg(feature = "yes"bad)] mod bad_cfg {}
+        #[path = "works\x2\
+          ers"] mod invalid_split_escape;
         #[cfg(no_evidence)] mod inactive { #![cfg(false)] mod unreachable; }
     "#,
     );
@@ -1072,6 +1095,10 @@ fn test_rejects_literal_suffixes_and_proves_inline_inactivity() {
     for (name, expected) in [
         ("bad_path", r#"#[path = "works.rs"bad]"#),
         ("bad_cfg", r#"#[cfg(feature = "yes"bad)]"#),
+        (
+            "invalid_split_escape",
+            "#[path = \"works\\x2\\\n          ers\"]",
+        ),
     ] {
         let node = module(&tree, name);
         let ModuleResolution::InvalidAttribute { span } = node.resolution() else {
@@ -1111,6 +1138,11 @@ fn test_control_attributes_follow_rust_grammar_and_line_endings() {
             "#[path = \"wor\\\r\n   ks.rs\"] mod continua;\n",
             "#[path = \"works.rs\\\n   \"] mod terminal_continuation;\n",
             "#[path = \"wor\\\n\n    ks.rs\"] mod multiple_continuations;\n",
+            "#[path = \"works\\\n \r.rs\"] mod cr_continuation;\n",
+            "#[cfg(any(yes, r#self))] mod invalid_raw_cfg {}\n",
+            "#[unsafe(cfg(false))] mod unsafe_cfg {}\n",
+            "#[unsafe(path = \"works.rs\")] mod unsafe_path;\n",
+            "mod r#self { mod misleading {} }\n",
         ),
     );
     publish(&mut input, 2, 0, "");
@@ -1136,12 +1168,21 @@ fn test_control_attributes_follow_rust_grammar_and_line_endings() {
         budget(),
     )
     .unwrap();
-    for name in ["missing_bracket", "missing_comma"] {
+    for name in [
+        "missing_bracket",
+        "missing_comma",
+        "invalid_raw_cfg",
+        "unsafe_cfg",
+        "unsafe_path",
+    ] {
         let ModuleResolution::InvalidAttribute { span } = module(&tree, name).resolution() else {
             panic!("{name} 必须给出无效属性的位置");
         };
         assert!(source.slice(span).unwrap().starts_with("#["));
     }
+    let malformed = module(&tree, "self");
+    assert_eq!(malformed.resolution(), ModuleResolution::IncompleteSyntax);
+    assert!(malformed.children().next().is_none());
     for name in ["raw_name", "raw_crlf", "ordinary_crlf"] {
         assert_eq!(
             module(&tree, name).activity(),
@@ -1158,6 +1199,7 @@ fn test_control_attributes_follow_rust_grammar_and_line_endings() {
         "continua",
         "terminal_continuation",
         "multiple_continuations",
+        "cr_continuation",
     ] {
         let node = module(&tree, name);
         assert_eq!(node.resolution(), ModuleResolution::Resolved, "{name}");

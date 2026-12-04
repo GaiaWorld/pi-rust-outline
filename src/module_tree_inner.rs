@@ -249,7 +249,7 @@ impl<'a> Configuration<'a> {
                 }
                 None => ra_ap_syntax::utils::is_identifier(setting.name, edition),
             };
-            if !valid || without_raw_prefix(setting.name) == "_" {
+            if !valid || !valid_name_spelling(setting.name) {
                 return Err(ModuleBuildError::InvalidCfg { index });
             }
             let name = normalized_name(setting.name).into_owned();
@@ -347,6 +347,13 @@ impl<'a> Configuration<'a> {
 
 fn without_raw_prefix(name: &str) -> &str {
     name.strip_prefix("r#").unwrap_or(name)
+}
+
+fn valid_name_spelling(name: &str) -> bool {
+    !matches!(
+        name,
+        "_" | "r#_" | "r#self" | "r#Self" | "r#super" | "r#crate"
+    )
 }
 
 fn normalized_name(name: &str) -> Cow<'_, str> {
@@ -448,7 +455,7 @@ impl Attributes {
             };
             let span = source_span(source, attribute.syntax().text_range());
             if attribute.r_brack_token().is_none() || has_error_child(attribute.syntax()) {
-                match meta.simple_name().as_deref().map(without_raw_prefix) {
+                match control_name(&meta) {
                     Some("cfg" | "cfg_attr") => output.condition.apply(Truth::True, Err(()), span),
                     Some("path") if include_paths && output.allow_default => {
                         if let Some(span) = span {
@@ -493,10 +500,10 @@ impl Attributes {
                         };
                         output.condition.apply(guard, value, span);
                     }
-                    other => match other.simple_name().as_deref().map(without_raw_prefix) {
+                    other => match control_name(&other) {
                         Some("cfg" | "cfg_attr") => output.condition.apply(guard, Err(()), span),
                         Some("path") if include_paths && output.allow_default => {
-                            if let Some(path) = path_string(other, configuration.edition) {
+                            if let Some(path) = path_string(other) {
                                 output.paths.push(PathAttribute::Request(path));
                             } else if let Some(span) = span {
                                 output.paths.push(PathAttribute::Invalid(span));
@@ -514,6 +521,19 @@ impl Attributes {
     fn definite_path(&self) -> Option<&PathAttribute> {
         let first = self.paths.first()?;
         (!self.allow_default && self.paths.iter().all(|path| path == first)).then_some(first)
+    }
+}
+
+fn control_name(meta: &ast::Meta) -> Option<&'static str> {
+    let mut current = meta.clone();
+    while let ast::Meta::UnsafeMeta(wrapped) = current {
+        current = wrapped.meta()?;
+    }
+    match current.simple_name().as_deref().map(without_raw_prefix) {
+        Some("cfg") => Some("cfg"),
+        Some("cfg_attr") => Some("cfg_attr"),
+        Some("path") => Some("path"),
+        _ => None,
     }
 }
 
@@ -555,7 +575,7 @@ fn typed_control_meta(meta: ast::Meta, edition: Edition) -> ast::Meta {
         .unwrap_or(meta)
 }
 
-fn path_string(meta: ast::Meta, edition: Edition) -> Option<String> {
+fn path_string(meta: ast::Meta) -> Option<String> {
     let ast::Meta::KeyValueMeta(value) = meta else {
         return None;
     };
@@ -568,68 +588,34 @@ fn path_string(meta: ast::Meta, edition: Edition) -> Option<String> {
     let ast::LiteralKind::String(string) = literal.kind() else {
         return None;
     };
-    Some(decoded_string(&string, edition)?.into_owned())
+    Some(decoded_string(&string)?.into_owned())
 }
 
-fn decoded_string(string: &ast::String, edition: Edition) -> Option<Cow<'_, str>> {
+fn decoded_string(string: &ast::String) -> Option<Cow<'_, str>> {
     let (opening, remainder) = string.text().split_once('"')?;
-    let (_, closing) = remainder.rsplit_once('"')?;
+    let (body, closing) = remainder.rsplit_once('"')?;
     // 上游解码返回引号内的内容。Rust 条件值与路径均要求结束引号和定界符后
     // 没有字面量后缀（literal suffix）。原始字符串的 # 必须成对。
     if opening.strip_prefix('r').unwrap_or(opening) != closing {
         return None;
     }
-    let mut text = Cow::Borrowed(string.text());
-    if text.contains("\r\n") {
+    let text = if body.contains("\r\n") {
         // Rust 在词法分析前归一化原文的 CRLF，转义产生的字符不受影响。
-        text = Cow::Owned(text.replace("\r\n", "\n"));
+        Cow::Owned(body.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(body)
+    };
+    if opening.starts_with('r') || !text.contains('\\') {
+        return (!text.contains('\r')).then_some(text);
     }
-    if text.contains('\r') {
-        return None;
-    }
-    if !opening.starts_with('r') && text.contains("\\\n") {
-        // 编译器允许续行并跳过之后的 ASCII 空白。先消化续行，再复用上游的转义解码。
-        // 这里的改写只用于字面量取值，源码位置始终指向原文。
-        text = Cow::Owned(without_string_continuations(&text));
-    }
-    match text {
-        Cow::Borrowed(_) => string.value().ok(),
-        Cow::Owned(text) => {
-            let ast::Expr::Literal(literal) = ast::Expr::parse(&text, edition).tree() else {
-                return None;
-            };
-            let ast::LiteralKind::String(token) = literal.kind() else {
-                return None;
-            };
-            Some(Cow::Owned(token.value().ok()?.into_owned()))
-        }
-    }
-}
-
-fn without_string_continuations(text: &str) -> String {
-    let mut output = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character != '\\' {
-            output.push(character);
-            continue;
-        }
-        match chars.next() {
-            Some('\n') => {
-                while chars
-                    .peek()
-                    .is_some_and(|next| matches!(next, ' ' | '\n' | '\t'))
-                {
-                    chars.next();
-                }
-            }
-            escaped => {
-                output.push('\\');
-                output.extend(escaped);
-            }
-        }
-    }
-    output
+    // 上游解码器在同一步核对续行和转义。只有真正的转义错误才拒绝该属性。
+    let mut decoded = String::with_capacity(text.len());
+    let mut invalid = false;
+    ra_ap_syntax::unescape::unescape_str(&text, |_, character| match character {
+        Ok(character) => decoded.push(character),
+        Err(error) => invalid |= error.is_fatal(),
+    });
+    (!invalid).then_some(Cow::Owned(decoded))
 }
 
 fn cfg_predicate(
@@ -709,9 +695,12 @@ fn cfg_atom(atom: ast::CfgAtom, configuration: &Configuration<'_>) -> Result<Tru
         return Ok(Truth::False);
     }
     let name = atom.ident_token().ok_or(())?;
+    if !valid_name_spelling(name.text()) {
+        return Err(());
+    }
     if atom.eq_token().is_some() {
         let value = ast::String::cast(atom.string_token().ok_or(())?).ok_or(())?;
-        let decoded = decoded_string(&value, configuration.edition).ok_or(())?;
+        let decoded = decoded_string(&value).ok_or(())?;
         Ok(configuration.setting(name.text(), Some(decoded.as_ref())))
     } else {
         Ok(configuration.setting(name.text(), None))
@@ -876,16 +865,20 @@ impl FileEvidence {
                 } else {
                     ModuleBody::Incomplete
                 };
+                let name = module.name();
+                let invalid_name = name.as_ref().is_some_and(|name| {
+                    name.syntax()
+                        .first_token()
+                        .is_some_and(|token| !valid_name_spelling(token.text()))
+                });
                 scopes[enclosing.scope].children.push(Declaration {
                     outline_index,
                     span,
-                    name: module
-                        .name()
-                        .and_then(|name| source_span(source, name.syntax().text_range())),
+                    name: name.and_then(|name| source_span(source, name.syntax().text_range())),
                     block: enclosing.block,
                     attributes,
                     body,
-                    recovered: enclosing.recovered || enclosing.associated_items,
+                    recovered: enclosing.recovered || enclosing.associated_items || invalid_name,
                 });
                 if let ModuleBody::Inline { scope, .. } = body {
                     // 父模块的激活由构建过程处理。内联体的后代只附加自己的条件及词法容器。
