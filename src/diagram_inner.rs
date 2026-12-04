@@ -17,6 +17,7 @@ impl DiagnosticScope {
     fn includes(self, span: Option<SourceSpan>) -> bool {
         match self {
             Self::File => true,
+            // 零宽诊断（diagnostic）表示一个位置，使用半开区间的点包含关系。
             Self::Section(Some(scope)) => span.is_some_and(|span| {
                 scope.version() == span.version()
                     && scope.start_byte() < scope.end_byte()
@@ -59,6 +60,7 @@ impl<'a> Item<'a> {
     fn visible(&self, detail: DiagramDetail) -> bool {
         match self {
             Self::Syntax(node) => detail == DiagramDetail::Full || !node.is_token(),
+            // 物理模块声明由原逻辑模块（logical module）分支承接，避免重复的主体和路径。
             Self::Outline {
                 node,
                 logical: true,
@@ -143,11 +145,8 @@ fn visible_diagnostics(file: &FileOutline, detail: DiagramDetail) -> &[SyntaxDia
 
 fn module_items<'a>(module: ModuleNode<'a>, context: ViewContext<'a>) -> Items<'a> {
     let modules = module.children().map(Item::Module);
-    if module.activity() != ModuleActivity::Active
-        || module.resolution() != ModuleResolution::Resolved
-    {
-        return Box::new(modules);
-    }
+    let active = module.activity() == ModuleActivity::Active
+        && module.resolution() == ModuleResolution::Resolved;
     let Some(definition) = module.definition() else {
         return Box::new(modules);
     };
@@ -166,16 +165,21 @@ fn module_items<'a>(module: ModuleNode<'a>, context: ViewContext<'a>) -> Items<'
             (roots, DiagnosticScope::File)
         }
     };
-    let declarations = nodes.map(|node| Item::Outline {
-        node,
-        logical: true,
-    });
+    let declarations = active
+        .then_some(nodes)
+        .into_iter()
+        .flatten()
+        .map(|node| Item::Outline {
+            node,
+            logical: true,
+        });
     let diagnostics = visible_diagnostics(file, context.detail)
         .iter()
         .map(move |diagnostic| Item::Diagnostic(diagnostic, scope));
     // 同树证据只对活动且具有定义的模块给出已确认外部库（external crate）。
     let external = context
         .dependencies
+        .filter(|_| active)
         .and_then(|dependencies| dependencies.external_crates(module).ok())
         .into_iter()
         .flatten()
@@ -291,7 +295,14 @@ impl Line<'_> {
             })?;
             self.label(name)?;
         }
-        self.state(directory.content().map(|content| content.latest), detail)
+        let content = directory.content();
+        if !name.is_empty() {
+            write!(self, " [root {}]", path.root_id())?;
+        }
+        if let Some(source) = content.and_then(|content| content.published) {
+            self.position(source.span(0, source.text().len() as u32), detail)?;
+        }
+        self.state(content.map(|content| content.latest), detail)
     }
 
     fn module(&mut self, module: ModuleNode<'_>, detail: DiagramDetail) -> fmt::Result {
@@ -304,16 +315,20 @@ impl Line<'_> {
                 " → "
             })?;
             self.label(definition.path.relative())?;
+            write!(self, " [root {}]", definition.path.root_id())?;
             self.position(Some(definition.span), detail)?;
         } else if let Some(declaration) = module.declaration() {
             self.position(declaration.span(), detail)?;
         }
-        write!(
-            self,
-            " [{:?}, {:?}]",
-            module.activity(),
-            module.resolution()
-        )?;
+        write!(self, " [{:?}, ", module.activity())?;
+        match module.resolution() {
+            ModuleResolution::InvalidAttribute { span } => {
+                self.write_str("InvalidAttribute")?;
+                self.position(Some(span), detail)?;
+            }
+            resolution => write!(self, "{resolution:?}")?,
+        }
+        self.write_char(']')?;
         self.state(module.content().map(|content| content.latest), detail)
     }
 
@@ -381,12 +396,17 @@ impl Line<'_> {
             Item::Module(module) => {
                 self.module(*module, detail)?;
                 if let Some(limit) = context.module_limit {
-                    if module.parent().is_none() {
-                        let (name, span) = match limit {
-                            ModuleLimit::Files { at } => ("files", at),
-                            ModuleLimit::Nodes { at } => ("nodes", at),
-                            ModuleLimit::Candidates { at } => ("candidates", at),
-                        };
+                    let (name, span) = match limit {
+                        ModuleLimit::Files { at } => ("files", at),
+                        ModuleLimit::Nodes { at } => ("nodes", at),
+                        ModuleLimit::Candidates { at } => ("candidates", at),
+                    };
+                    let definition = module.definition().map(|definition| definition.span);
+                    let declaration = module.declaration().and_then(|node| node.span());
+                    if module.parent().is_none()
+                        || DiagnosticScope::Section(definition).includes(span)
+                        || DiagnosticScope::Section(declaration).includes(span)
+                    {
                         write!(self, " [module limit {name}")?;
                         self.position(span, detail)?;
                         self.write_char(']')?;

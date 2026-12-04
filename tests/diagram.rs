@@ -23,7 +23,7 @@ use pi_rust_outline::views::syntax_walk;
 
 const EDITION: RustEdition = RustEdition::Rust2021;
 
-// 从实际原文字节建立固定标签及半开范围。
+// 用固定文件版本（file version）接纳测试原文字节。
 fn input(text: &str) -> Arc<SourceText> {
     Arc::new(
         SourceText::from_bytes(
@@ -194,7 +194,7 @@ fn test_budget_boundaries_keep_only_complete_lines_and_shallow_siblings() {
 // @trace 4
 /// TextDiagram::directory 和 modules 读取同次目录、实际外置路径及已核外部库。
 #[test]
-fn test_directory_and_module_viz_keep_real_paths_and_dependency_identity() {
+fn test_directory_and_module_diagrams_keep_real_paths_and_dependency_identity() {
     let root = VirtualPath::new(21, "src/lib.rs").unwrap();
     let codec_path = VirtualPath::new(21, "src/codec.rs").unwrap();
     let inventory = Arc::new(
@@ -284,6 +284,12 @@ fn test_directory_and_module_viz_keep_real_paths_and_dependency_identity() {
     );
     assert!(dir.text().contains("codec.rs"));
     assert!(dir.text().contains("run"));
+    assert!(dir
+        .text()
+        .lines()
+        .any(|line| line.contains("file src/codec.rs")
+            && line.contains("[root 21]")
+            && line.contains("@2:1:0..")));
     let graph = TextDiagram::modules(
         &tree,
         [DiagramRoot::Subtree(tree.root())],
@@ -296,6 +302,10 @@ fn test_directory_and_module_viz_keep_real_paths_and_dependency_identity() {
     assert!(graph.text().contains("missing"));
     assert!(graph.text().contains("Missing"));
     assert!(graph.text().contains("pkg-id"));
+    assert!(graph
+        .text()
+        .lines()
+        .any(|line| line.contains("src/codec.rs") && line.contains("[root 21]")));
     assert!(graph.text().contains("run"));
 
     assert_eq!(
