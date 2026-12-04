@@ -338,16 +338,64 @@ fn byte_range(source: &SourceText, range: TextRange) -> Option<ByteRange> {
     source.span(start, end).map(|_| start..end)
 }
 
-fn node_at_location_inner(_outline: &FileOutline, _location: SyntaxLocation) -> Option<OutlineNode<'_>> {
-    todo!("从大纲索引查找范围和语法角色相同的条目")
+fn node_at_location_inner(
+    outline: &FileOutline,
+    location: SyntaxLocation,
+) -> Option<OutlineNode<'_>> {
+    let start = location.span.start_byte();
+    let end = location.span.end_byte();
+    let first = outline
+        .records
+        .partition_point(|record| record.span.as_ref().is_some_and(|span| span.start < start));
+    for (offset, record) in outline.records[first..].iter().enumerate() {
+        let range = record.span.as_ref()?;
+        if range.start != start {
+            break;
+        }
+        if range.end == end
+            && record.syntax_depth == location.depth
+            && record.syntax_kind == location.kind
+        {
+            return Some(OutlineNode {
+                outline,
+                index: first + offset,
+            });
+        }
+    }
+    None
 }
 
-fn containing_node_inner(_outline: &FileOutline, _span: SourceSpan) -> Option<OutlineNode<'_>> {
-    todo!("从最近的源码位置按父项核对包围范围")
+fn containing_node_inner(outline: &FileOutline, span: SourceSpan) -> Option<OutlineNode<'_>> {
+    let mut candidate = outline
+        .records
+        .partition_point(|record| {
+            record
+                .span
+                .as_ref()
+                .is_some_and(|range| range.start <= span.start_byte())
+        })
+        .checked_sub(1);
+    while let Some(index) = candidate {
+        let record = &outline.records[index];
+        if record
+            .span
+            .as_ref()
+            .is_some_and(|range| range.end >= span.end_byte())
+        {
+            return Some(OutlineNode { outline, index });
+        }
+        candidate = record.parent;
+    }
+    None
 }
 
-fn outline_location_inner(_node: &OutlineNode<'_>) -> Option<SyntaxLocation> {
-    todo!("借助已有大纲记录取得确切语法位置")
+fn outline_location_inner(node: &OutlineNode<'_>) -> Option<SyntaxLocation> {
+    let record = node.record();
+    Some(SyntaxLocation {
+        span: node.span()?,
+        depth: record.syntax_depth,
+        kind: record.syntax_kind,
+    })
 }
 
 fn direct_children_inner<'a>(

@@ -60,18 +60,23 @@ fn children_inner<'a>(
 }
 
 fn shared_input_inner(
-    _source: &Arc<SourceText>,
-    _tree: &Parse<SourceFile>,
+    source: &Arc<SourceText>,
+    tree: &Parse<SourceFile>,
 ) -> (Arc<SourceText>, SourceFile) {
-    todo!("借用原文及同次语法树的共享句柄")
+    (Arc::clone(source), tree.tree())
 }
 
-fn syntax_location_inner(_source: &SourceText, _node: &SyntaxNode) -> Option<SyntaxLocation> {
-    todo!("以确切范围、深度和语法种类记录节点")
+fn syntax_location_inner(source: &SourceText, node: &SyntaxNode) -> Option<SyntaxLocation> {
+    let range = node.text_range();
+    Some(SyntaxLocation {
+        span: source.span(range.start().into(), range.end().into())?,
+        depth: node.ancestors().skip(1).count(),
+        kind: node.kind(),
+    })
 }
 
-fn element_location_inner(_source: &SourceText, _element: &ParserElement) -> Option<SyntaxLocation> {
-    todo!("只读取语法节点的确切位置")
+fn element_location_inner(source: &SourceText, element: &ParserElement) -> Option<SyntaxLocation> {
+    syntax_location_inner(source, element.as_node()?)
 }
 
 fn outline_input_inner(

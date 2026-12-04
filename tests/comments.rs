@@ -1,0 +1,513 @@
+#![cfg(feature = "syntax")]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use pi_rust_outline::comments::{
+    self, CommentCapture, CommentDiagnostic, CommentIndex, CommentIssue, CommentKind, CommentLimit,
+    CommentLookupError, CommentOptions, CommentOwnership, CommentResponse, CommentSelection,
+    CommentStatus, ExtractedKind,
+};
+use pi_rust_outline::outline::{OutlineName, OutlineNode};
+use pi_rust_outline::source::{FileVersion, SourceText};
+use pi_rust_outline::syntax::{ParsedFile, RustEdition};
+
+const EDITION: RustEdition = RustEdition::Rust2021;
+
+fn source(text: &str) -> Arc<SourceText> {
+    Arc::new(
+        SourceText::from_bytes(
+            FileVersion {
+                file_id: 7,
+                revision: 3,
+            },
+            text.as_bytes().to_vec(),
+            text.len() as u32,
+        )
+        .unwrap(),
+    )
+}
+
+fn name<'a>(node: &OutlineNode<'a>) -> Option<&'a str> {
+    match node.name() {
+        OutlineName::Named { text, .. } => Some(text),
+        _ => None,
+    }
+}
+
+// @trace 1
+/// 词元（token）保留原文和独立的 Rust 问题，恢复过程中仍能读取源码。
+#[test]
+fn test_raw_comments_and_rust_placement() {
+    let input = source(concat!(
+        "//! 根文档\r\n",
+        "/* outer /* inner */ rest */\n",
+        "const S: &str = \"// literal\";\n",
+        "/// 合法字段的容器\nstruct S2 { /// field\n a: u8 }\n",
+        "fn one() { //! 函数正文\n let _ = { //! 初始值\n 1 }; }\n",
+        "unknown! { /// 未展开\n }\n",
+        "/// 不允许\r继续\nfn two() {}\n",
+        "/* unfinished /* nested */",
+    ));
+    let parsed = ParsedFile::parse(Arc::clone(&input), EDITION);
+    let index = CommentIndex::from_syntax(&parsed);
+    assert!(std::ptr::eq(index.source(), input.as_ref()));
+    assert_eq!(index.key(), parsed.key());
+    let all = index.comments().collect::<Vec<_>>();
+    assert_eq!(all.len(), 9);
+    assert_eq!(all[0].kind(), CommentKind::InnerLineDoc);
+    assert_eq!(all[0].raw(), "//! 根文档\r");
+    assert_eq!(all[0].body(), " 根文档");
+    assert_eq!(
+        all[0].owner().unwrap().syntax(&parsed).unwrap().kind_name(),
+        "SOURCE_FILE"
+    );
+    assert_eq!(all[0].issue(), None);
+    assert_eq!(all[1].body(), " outer /* inner */ rest ");
+    assert_eq!(
+        all[3].owner().unwrap().syntax(&parsed).unwrap().kind_name(),
+        "RECORD_FIELD"
+    );
+    assert_eq!(
+        all[4].owner().unwrap().syntax(&parsed).unwrap().kind_name(),
+        "FN"
+    );
+    assert_eq!(all[5].issue(), Some(CommentIssue::InvalidDocPlacement));
+    assert_eq!(all[6].issue(), Some(CommentIssue::UnresolvedDocPlacement));
+    assert_eq!(all[7].issue(), Some(CommentIssue::BareCarriageReturn));
+    assert_eq!(all[8].issue(), Some(CommentIssue::UnterminatedBlock));
+    assert_eq!(all[8].raw(), "/* unfinished /* nested */");
+    assert_eq!(all[8].body(), " unfinished /* nested */");
+    assert!(!parsed.diagnostics().is_empty());
+    let byte = all[3].body_span().start_byte();
+    let at = input.span(byte, byte).unwrap();
+    assert_eq!(
+        index.comments_in(at).unwrap().next().unwrap().span(),
+        all[3].span()
+    );
+    let foreign = source("---");
+    let changed = SourceText::from_bytes(
+        FileVersion {
+            file_id: 8,
+            revision: 3,
+        },
+        Vec::new(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        index.comments_in(changed.span(0, 0).unwrap()).err(),
+        Some(CommentLookupError::InvalidRange)
+    );
+    assert_eq!(
+        index
+            .comments_in(foreign.span(0, 0).unwrap())
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+// @trace 2
+/// 大纲和具体语法树（CST）可共用资料，深度和来源用于精确双向查找。
+#[test]
+fn test_design_and_mermaid_link_to_the_same_declaration() {
+    let input = source(concat!(
+        "//@to_design: 读取输入\r\n",
+        "// @to_design 同行第二条\r\n",
+        "/// # 流程\r\n",
+        "/// ``` mermaid\r\n",
+        "/// flowchart LR\r\n",
+        "///   A[读取] --> B[解析]\r\n",
+        "/// ```\r\n",
+        "#[inline]\r\nfn decode() {}\r\n",
+    ));
+    let (parsed, outline, extraction) =
+        comments::parse_views(Arc::clone(&input), EDITION, Default::default(), None);
+    let items = extraction.records().collect::<Vec<_>>();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].kind(), &ExtractedKind::Design);
+    assert_eq!(input.slice(items[0].marker().unwrap()), Some("@to_design"));
+    assert_eq!(items[0].text(), "读取输入");
+    assert_eq!(items[1].text(), "同行第二条");
+    assert_eq!(items[2].kind(), &ExtractedKind::Mermaid);
+    assert_eq!(items[2].text(), "flowchart LR\n  A[读取] --> B[解析]");
+    assert_eq!(items[2].parts().len(), 2);
+    assert_eq!(
+        input.slice(items[2].parts()[1]),
+        Some("  A[读取] --> B[解析]")
+    );
+    assert_eq!(items[2].comments().len(), 4);
+    let declaration = outline.roots().next().unwrap();
+    let syntax = declaration.syntax(&parsed).unwrap();
+    let texts = |items: Vec<comments::ExtractedComment<'_>>| {
+        items
+            .iter()
+            .map(|item| item.text().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let expected = texts(items.clone());
+    assert_eq!(
+        texts(extraction.for_outline(&declaration).unwrap().collect()),
+        expected
+    );
+    assert_eq!(
+        texts(extraction.for_syntax(&syntax).unwrap().collect()),
+        expected
+    );
+    assert_eq!(
+        extraction
+            .index()
+            .for_outline(&declaration)
+            .unwrap()
+            .count(),
+        7
+    );
+    for item in items {
+        let owner = item.owner().unwrap();
+        assert_eq!(owner.syntax(&parsed).unwrap().kind_name(), "FN");
+        assert_eq!(name(&owner.outline(&outline).unwrap()), Some("decode"));
+    }
+    let rebuilt = outline.parse_syntax();
+    let attached = extraction.records().next().unwrap().owner().unwrap();
+    assert_eq!(
+        attached.syntax(&rebuilt).unwrap().span(),
+        declaration.span()
+    );
+    let foreign = ParsedFile::parse(source(input.text()), EDITION);
+    assert_eq!(
+        attached.syntax(&foreign).err(),
+        Some(CommentLookupError::SourceMismatch)
+    );
+    assert_eq!(
+        extraction.for_syntax(&foreign.root()).err(),
+        Some(CommentLookupError::SourceMismatch)
+    );
+    let other_edition = ParsedFile::parse(Arc::clone(&input), RustEdition::Rust2024);
+    assert_eq!(
+        attached.syntax(&other_edition).err(),
+        Some(CommentLookupError::ParseKeyMismatch)
+    );
+    assert!(extraction
+        .runs()
+        .iter()
+        .all(|run| run.status == CommentStatus::NotRun));
+}
+
+// @trace 3
+/// 合格组同步运行一次。无效自定义范围、错误和 Rust 违规分别可见。
+#[test]
+fn test_custom_hooks_are_scoped_synchronous_and_atomic() {
+    let input = source(concat!(
+        "/// good\n/// section\nfn good() {}\n",
+        "/// skipped\rbroken\n/// choose alone\nfn skip() {}\n",
+        "// bad return\n",
+        "// failed callback\n",
+        "// unused format\n",
+        "// valid after failures\n",
+    ));
+    let outside = input.span(0, 1).unwrap();
+    let mut seen = Vec::new();
+    let options = CommentOptions {
+        builtins: false,
+        ..Default::default()
+    };
+    let (parsed, outline, result) = comments::parse_views(
+        Arc::clone(&input),
+        EDITION,
+        options,
+        Some(&mut |group| {
+            let comments = group.comments().collect::<Vec<_>>();
+            let first = comments[0];
+            seen.push(first.body().to_owned());
+            match first.body().trim() {
+                "good" => Ok(CommentResponse::Applied {
+                    captures: vec![CommentCapture {
+                        category: "doc".into(),
+                        parts: comments.iter().map(|item| item.body_span()).collect(),
+                        fields: BTreeMap::from([("rule".into(), "example".into())]),
+                    }],
+                    diagnostics: vec![CommentDiagnostic {
+                        span: comments[1].body_span(),
+                        message: "检查正文".into(),
+                    }],
+                }),
+                "bad return" => Ok(CommentResponse::Applied {
+                    captures: vec![CommentCapture {
+                        category: "out".into(),
+                        parts: vec![outside],
+                        fields: BTreeMap::new(),
+                    }],
+                    diagnostics: vec![CommentDiagnostic {
+                        span: first.body_span(),
+                        message: "同组不提交".into(),
+                    }],
+                }),
+                "failed callback" => Err("本组拒绝".into()),
+                "unused format" => Ok(CommentResponse::NotApplicable),
+                _ => Ok(CommentResponse::Applied {
+                    captures: vec![],
+                    diagnostics: vec![],
+                }),
+            }
+        }),
+    );
+    assert_eq!(
+        seen,
+        [
+            " good",
+            " bad return",
+            " failed callback",
+            " unused format",
+            " valid after failures"
+        ]
+    );
+    let runs = result.runs();
+    assert_eq!(runs.len(), 6);
+    assert_eq!(runs[0].status, CommentStatus::Violations);
+    assert_eq!(input.slice(runs[0].diagnostics[0].span), Some(" section"));
+    assert!(matches!(
+        runs[1].status,
+        CommentStatus::Skipped {
+            issue: CommentIssue::BareCarriageReturn,
+            ..
+        }
+    ));
+    assert_eq!(runs[2].status, CommentStatus::InvalidResponse);
+    assert!(runs[2].diagnostics.is_empty());
+    assert_eq!(runs[3].status, CommentStatus::Failed("本组拒绝".into()));
+    assert_eq!(runs[4].status, CommentStatus::NotApplicable);
+    assert_eq!(runs[5].status, CommentStatus::Passed);
+    assert_eq!(result.records().len(), 1);
+    let item = result.records().next().unwrap();
+    assert_eq!(item.kind(), &ExtractedKind::Custom("doc".into()));
+    assert_eq!(item.text(), " good\n section");
+    assert_eq!(
+        item.fields().get("rule").map(String::as_str),
+        Some("example")
+    );
+    assert_eq!(
+        name(&item.owner().unwrap().outline(&outline).unwrap()),
+        Some("good")
+    );
+    assert!(item.owner().unwrap().syntax(&parsed).is_ok());
+    let selected = result
+        .index()
+        .comments()
+        .find(|item| item.body() == " choose alone")
+        .unwrap();
+    let mut chosen = 0;
+    let partial = result
+        .index()
+        .extract(
+            CommentSelection::One(selected),
+            options,
+            Some(&mut |group| {
+                chosen += group.comments().len();
+                Ok(CommentResponse::NotApplicable)
+            }),
+        )
+        .unwrap();
+    assert_eq!(chosen, 1);
+    assert_eq!(partial.runs()[0].status, CommentStatus::NotApplicable);
+}
+
+// @trace 4
+/// 设计标记的相邻声明证据遵守空行、词法容器和真实词元边界。
+#[test]
+fn test_design_markers_keep_unattached_content() {
+    let (_, outline, result) = comments::parse_views(
+        source(concat!(
+            "// @to_design: detached\n\nstruct NotAttached;\n",
+            "const SAMPLE: &str = \"//@to_design: literal\"; // @to_design trailing\n",
+            "fn next() {}\n",
+            "// @to_design allowed\nimpl NotAttached {\n",
+            "  // @to_design: method\n  #[allow(dead_code)]\n  fn act(&self) {}\n",
+            "}\n",
+            "// @to_design_empty is not a marker\n",
+            "// @to_design\nstruct Empty;\n",
+        )),
+        EDITION,
+        Default::default(),
+        None,
+    );
+    let items = result.records().collect::<Vec<_>>();
+    assert_eq!(
+        items.iter().map(|item| item.text()).collect::<Vec<_>>(),
+        ["detached", "trailing", "allowed", "method", ""]
+    );
+    assert!(items[..3].iter().all(|item| item.owner().is_none()));
+    assert_eq!(
+        items[3].owner().unwrap().ownership(),
+        CommentOwnership::AdjacentDeclaration
+    );
+    assert_eq!(
+        name(&items[3].owner().unwrap().outline(&outline).unwrap()),
+        Some("act")
+    );
+    assert_eq!(
+        name(&items[4].owner().unwrap().outline(&outline).unwrap()),
+        Some("Empty")
+    );
+    assert_eq!(
+        items[4].parts()[0].start_byte(),
+        items[4].parts()[0].end_byte()
+    );
+}
+
+// @trace 5
+/// 支持多种明确闭合围栏（fenced code block）、空块和原始行位置。
+#[test]
+fn test_mermaid_fences_are_closed_and_scoped() {
+    let input = source(concat!(
+        "/**\n * \\text\n * ~~~~ mermaid\n * a --> b\n * ~~~~~\n * ```mermaid\n * ```\n */\nfn block() {}\n",
+        "/// ````rust\n/// ```mermaid\n/// hidden\n/// ```\n/// ````\n",
+        "/// ```mermaid title\n/// open\nfn later() {}\n",
+    ));
+    let (outline, report) =
+        comments::parse_outline(Arc::clone(&input), EDITION, Default::default(), None);
+    let items = report.records().collect::<Vec<_>>();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].text(), "a --> b");
+    assert_eq!(input.slice(items[0].parts()[0]), Some("a --> b"));
+    assert_eq!(items[1].text(), "");
+    assert!(items[1].parts().is_empty());
+    assert_eq!(input.slice(items[1].marker().unwrap()), Some("```mermaid"));
+    assert_eq!(
+        name(&items[1].owner().unwrap().outline(&outline).unwrap()),
+        Some("block")
+    );
+    assert_eq!(
+        input.slice(report.runs()[1].unclosed_mermaid.unwrap()),
+        Some("```mermaid title")
+    );
+}
+
+// @trace 6
+/// 精确选择、预算边界、显式重建及大纲未投影原因可独立复验。
+#[test]
+fn test_independent_selection_budget_and_outline_context() {
+    let text = "//@to_design one\nfn first() { let n = 0; /* local */ let _ = n; }\n//@to_design two\nfn second() {}\n";
+    let (tree, result) = comments::parse_syntax(source(text), EDITION, Default::default(), None);
+    assert_eq!(result.records().len(), 2);
+    let outline = pi_rust_outline::outline::FileOutline::from_parsed(&tree);
+    let rebuilt = CommentIndex::from_outline(&outline);
+    let local = rebuilt
+        .comments()
+        .find(|item| item.body().contains("local"))
+        .unwrap();
+    assert_eq!(
+        name(&local.outline_context(&outline).unwrap().unwrap()),
+        Some("first")
+    );
+    assert_eq!(
+        local.lexical_parent().unwrap().ownership(),
+        CommentOwnership::Lexical
+    );
+    assert_eq!(
+        local.owner().unwrap().outline(&outline).err(),
+        Some(CommentLookupError::NoOutlineNode)
+    );
+    let selected = result
+        .index()
+        .extract(CommentSelection::One(local), Default::default(), None)
+        .unwrap();
+    assert_eq!(selected.runs().len(), 1);
+    assert_eq!(selected.runs()[0].span, local.span());
+    let exact = rebuilt.comments().next().unwrap().owner().unwrap();
+    let by_owner = rebuilt
+        .extract(CommentSelection::Owner(exact), Default::default(), None)
+        .unwrap();
+    assert_eq!(by_owner.records().len(), 1);
+    assert_eq!(by_owner.records().next().unwrap().text(), "one");
+    let group = rebuilt.groups().last().unwrap();
+    let by_group = rebuilt
+        .extract(CommentSelection::Group(group), Default::default(), None)
+        .unwrap();
+    assert_eq!(by_group.records().next().unwrap().text(), "two");
+    let mut calls = 0;
+    let before = rebuilt
+        .extract(
+            CommentSelection::All,
+            CommentOptions {
+                max_groups: 1,
+                ..Default::default()
+            },
+            Some(&mut |_| {
+                calls += 1;
+                Ok(CommentResponse::NotApplicable)
+            }),
+        )
+        .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(
+        before.limit_reached(),
+        Some(CommentLimit::Groups(local.span()))
+    );
+    assert_eq!(before.records().len(), 1);
+    let records = rebuilt
+        .extract(
+            CommentSelection::All,
+            CommentOptions {
+                max_records: 1,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        records.limit_reached(),
+        Some(CommentLimit::Records(
+            group.comments().next().unwrap().span()
+        ))
+    );
+    let bytes = rebuilt
+        .extract(
+            CommentSelection::All,
+            CommentOptions {
+                max_output_bytes: 0,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        bytes.limit_reached(),
+        Some(CommentLimit::Bytes(_))
+    ));
+    assert_eq!(bytes.records().len(), 0);
+    assert!(bytes.runs().is_empty());
+    let first = rebuilt.comments().next().unwrap();
+    let at_once = CommentSelection::One(first);
+    let exact_bytes = 4 * 24 + "one".len();
+    for (max_output_bytes, saved) in [(exact_bytes - 1, 0), (exact_bytes, 1)] {
+        let budget = CommentOptions {
+            max_output_bytes,
+            ..Default::default()
+        };
+        let output = rebuilt.extract(at_once, budget, None).unwrap();
+        assert_eq!(output.records().len(), saved);
+    }
+    let mut cancelled_calls = 0;
+    let cancelled = rebuilt
+        .extract(
+            CommentSelection::All,
+            Default::default(),
+            Some(&mut |_| {
+                cancelled_calls += 1;
+                Ok(if cancelled_calls == 2 {
+                    CommentResponse::Stop
+                } else {
+                    CommentResponse::NotApplicable
+                })
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        cancelled.limit_reached(),
+        Some(CommentLimit::Cancelled(local.span()))
+    );
+    assert_eq!(cancelled_calls, 2);
+    assert_eq!(cancelled.records().len(), 1);
+    assert_eq!(cancelled.runs().len(), 1);
+}

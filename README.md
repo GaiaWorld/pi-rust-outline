@@ -385,3 +385,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 # #[cfg(not(feature = "syntax"))]
 # fn main() {}
 ```
+
+## 注释（comment）的读取、同步验证及提取
+
+启用 `syntax`，并使用上文所需的同步释放（synchronous drop）和追踪（tracing）配置。`comments::parse_syntax`、`parse_outline` 或 `parse_views` 可在生成选定视图时同步提取同一份注释结果。读取已有语法树可使用 `CommentIndex::from_syntax`，按需从大纲重新读取可用 `CommentIndex::from_outline`。
+
+默认提取 `//@to_design` 的同行正文和 Rust 文档注释中显式闭合的 Mermaid 代码块。通过 `CommentOptions` 设置内置规则和资源预算（budget），通过可选 Rust 闭包（closure）提交自定义提取、诊断或停止请求。注释不合格时仍可读取原文和原因。只有通过 Rust 检查的组才交给回调（callback）。
+
+```rust
+# #[cfg(feature = "syntax")]
+use pi_rust_outline::{
+    comments::{parse_views, CommentOptions, ExtractedKind},
+    source::{FileVersion, SourceText},
+    syntax::RustEdition,
+};
+# #[cfg(feature = "syntax")]
+use std::sync::Arc;
+# #[cfg(feature = "syntax")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+let bytes = "//@to_design: 先检查输入\nfn decode() {}\n".as_bytes().to_vec();
+let source = Arc::new(SourceText::from_bytes(FileVersion { file_id: 1, revision: 0 }, bytes, 1024)?);
+let (parsed, outline, extracted) = parse_views(source, RustEdition::Rust2021, CommentOptions::default(), None);
+let function = outline.roots().next().expect("函数条目");
+let design = extracted.for_outline(&function)?.next().expect("设计说明");
+assert_eq!(design.kind(), &ExtractedKind::Design);
+assert_eq!(design.text(), "先检查输入");
+let syntax = design.owner().expect("相邻声明").syntax(&parsed)?;
+assert_eq!(syntax.kind_name(), "FN");
+assert_eq!(extracted.for_syntax(&syntax)?.count(), 1);
+# Ok(())
+# }
+# #[cfg(not(feature = "syntax"))]
+# fn main() {}
+```
+
+原文位置以 UTF-8 字节计。对不同原文对象或 Rust 版本（edition）的视图使用归属位置会得到定位错误。提取结果独立持有一份只读注释索引（comment index），查询过程中无需再次执行回调。
