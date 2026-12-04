@@ -9,9 +9,10 @@ include = ["/src/**", "/tests/source.rs", "/README.md", "/LICENSE"]
 
 [features]
 # 单文件解析（single-file parsing）。
-syntax = ["dep:ra_ap_syntax", "dep:ra-ap-rustc_lexer", "dep:unicode-normalization"]
+syntax = ["dep:ra_ap_syntax", "dep:ra-ap-rustc_lexer", "dep:unicode-normalization", "dep:pulldown-cmark"]
 
 [dependencies]
+pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 ra-ap-rustc_lexer = { version = "0.180", optional = true }
 ra_ap_syntax = { version = "=0.0.369", optional = true }
 unicode-normalization = { version = "0.1", default-features = false, optional = true }
