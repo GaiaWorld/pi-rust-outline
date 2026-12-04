@@ -231,6 +231,11 @@ impl<'a> SyntaxElement<'a> {
         self.parsed
     }
 
+    // 仅供同版本语法比较确定语法种类和空白，种类号不进入公开格式。
+    pub(crate) fn syntax_kind(&self) -> SyntaxKind {
+        self.element.kind()
+    }
+
     // 从实际语法元素走原树，给出相对深度。游走借用该结果的语法，不取得写权限。
     pub(crate) fn walk_elements(self) -> impl Iterator<Item = (usize, Self)> + 'a {
         walk_elements_inner(self)

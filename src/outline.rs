@@ -318,6 +318,11 @@ impl<'a> OutlineNode<'a> {
         self.outline
     }
 
+    // 只在原大纲对象内解释该位置，用于校验明确的跨版本映射。
+    pub(crate) fn index_in(&self, file: &FileOutline) -> Option<usize> {
+        std::ptr::eq(self.outline, file).then_some(self.index)
+    }
+
     pub(crate) fn location(&self) -> Option<SyntaxLocation> {
         outline_location_inner(self)
     }

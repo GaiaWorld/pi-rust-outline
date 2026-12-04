@@ -508,3 +508,27 @@ fn read_first_page(file: &ParsedFile) -> usize {
 # let _ = read_first_page;
 # }
 ```
+
+## 比较两个版本（diff）
+
+在 `diff::DiffInput` 中指定两端的快照（snapshot）标识和选区。用 `SyntaxDiff::compare` 比较具体语法树（CST）或词元（token），用 `OutlineDiff::compare` 比较文件、条目或实际构建中的逻辑模块。大纲默认跳过普通注释和函数体，语法比较默认保留原词元。两种差异均可读取原文、原始位置、诊断及完成状态。以 `TextPatch::between` 取得可重放的 UTF-8 编辑。
+
+```rust
+# #[cfg(feature = "syntax")]
+# {
+use pi_rust_outline::diff::{DiffInput, DiffOptions, SyntaxDiff, TextPatch};
+use pi_rust_outline::syntax::ParsedFile;
+
+fn changed(before: &ParsedFile, after: &ParsedFile) -> usize {
+    let result = SyntaxDiff::compare(
+        DiffInput { snapshot: 1, view: before.root() },
+        DiffInput { snapshot: 2, view: after.root() },
+        DiffOptions::default(),
+    );
+    let patch = TextPatch::between(before.source(), after.source());
+    assert_eq!(patch.apply(before.source(), u32::MAX).unwrap(), after.source().text());
+    result.changes().len()
+}
+# let _ = changed;
+# }
+```

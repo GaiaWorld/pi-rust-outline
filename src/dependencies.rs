@@ -418,6 +418,11 @@ impl<'a> CrateDependencies<'a> {
         Self::capture_inner(tree, declarations, files, facts)
     }
 
+    // 仅用于拒绝其它编译实例的生成证据。两份树可以拥有同名模块和同版原文。
+    pub(crate) fn is_for(&self, tree: &ModuleTree<'_>) -> bool {
+        std::ptr::eq(self.tree, tree)
+    }
+
     /// 读取所有已声明依赖，包括没有任何已确认源码引用的依赖。
     pub fn declarations(&self) -> &'a [CargoDependency<'a>] {
         self.declarations
