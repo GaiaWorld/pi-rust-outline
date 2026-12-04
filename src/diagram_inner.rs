@@ -299,7 +299,7 @@ impl Line<'_> {
         if !name.is_empty() {
             write!(self, " [root {}]", path.root_id())?;
         }
-        if let Some(source) = content.and_then(|content| content.published) {
+        if let Some(source) = content.as_ref().and_then(|content| content.published) {
             self.position(source.span(0, source.text().len() as u32), detail)?;
         }
         self.state(content.map(|content| content.latest), detail)
@@ -307,7 +307,14 @@ impl Line<'_> {
 
     fn module(&mut self, module: ModuleNode<'_>, detail: DiagramDetail) -> fmt::Result {
         self.write_str("mod ")?;
-        self.label(module.name().unwrap_or("crate"))?;
+        let name = module.name().unwrap_or_else(|| {
+            if module.parent().is_none() {
+                "crate"
+            } else {
+                "<missing name>"
+            }
+        });
+        self.label(name)?;
         if let Some(definition) = module.definition() {
             self.write_str(if self.style == DiagramStyle::Ascii {
                 " -> "
@@ -381,7 +388,7 @@ impl Line<'_> {
         Ok(())
     }
 
-    fn item(&mut self, item: &Item<'_>, context: ViewContext<'_>) -> fmt::Result {
+    fn item(&mut self, item: &Item<'_>, context: ViewContext<'_>, root: bool) -> fmt::Result {
         let detail = context.detail;
         match item {
             Item::Syntax(node) => {
@@ -416,6 +423,9 @@ impl Line<'_> {
                         write!(self, " [module limit {name}")?;
                         self.position(span, detail)?;
                         self.write_char(']')?;
+                    } else if root {
+                        // 上游仅发布整个构建的停止状态时，保留事实，不将它定位到当前选区。
+                        write!(self, " [build limit {name}]")?;
                     }
                 }
             }
@@ -498,7 +508,7 @@ impl<'a> Renderer<'a> {
                 }
                 line.write_str(branch)?;
             }
-            line.item(item, self.context)?;
+            line.item(item, self.context, depth == 0)?;
             line.write_char('\n')
         })();
         // 字节不足时取消本行。之前的完整 UTF-8 文本（UTF-8 text）与行计数保持一致。
