@@ -5,6 +5,8 @@
 pub mod directory;
 pub mod inventory;
 #[cfg(feature = "syntax")]
+pub mod module_tree;
+#[cfg(feature = "syntax")]
 pub mod outline;
 pub mod source;
 pub mod submission;

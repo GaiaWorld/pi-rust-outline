@@ -325,3 +325,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 # #[cfg(not(feature = "syntax"))]
 # fn main() {}
 ```
+
+## 逻辑模块树（logical module tree）
+
+`syntax` 功能开关（feature）下的 `module_tree` 目前提供接口预览。下面的例子可编译，构建和查询仍处于未实现状态。
+
+用 `ModuleSources::capture` 在同一份清单和会话上捕获模块源码（module sources）。每次 `ModuleTree::build` 消费一个构建上下文（build context），以指定根、Rust 版本（edition）及条件配置构建一棵树。相同的捕获可供多个编译实例（crate instance）使用，并可同时查看目录大纲（directory outline）。模块实例（module instance）可读取其原声明、路径候选（path candidate）及已有定义。
+
+```rust,no_run
+# #[cfg(feature = "syntax")]
+use std::{num::NonZeroU32, sync::Arc};
+
+# #[cfg(feature = "syntax")]
+use pi_rust_outline::inventory::{FileInventory, InventoryEntry, VirtualPath};
+# #[cfg(feature = "syntax")]
+use pi_rust_outline::module_tree::{BuildContext, ModuleBudget, ModuleSources, ModuleTree};
+# #[cfg(feature = "syntax")]
+use pi_rust_outline::source::FileVersion;
+# #[cfg(feature = "syntax")]
+use pi_rust_outline::submission::SourceSession;
+# #[cfg(feature = "syntax")]
+use pi_rust_outline::syntax::RustEdition;
+
+# #[cfg(feature = "syntax")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let root = VirtualPath::new(0, "src/lib.rs")?;
+    let inventory = Arc::new(FileInventory::new(
+        [InventoryEntry::File {
+            path: root.clone(),
+            file_id: 1,
+            rust: None,
+        }],
+        [VirtualPath::new(0, "src")?],
+    )?);
+    let mut session = SourceSession::new(Arc::clone(&inventory), 1024);
+    session.submit(FileVersion { file_id: 1, revision: 0 }, b"mod local {}".to_vec())?;
+    let sources = ModuleSources::capture(&inventory, &session, [])?;
+    let tree = ModuleTree::build(&sources, BuildContext {
+        crate_instance_id: 1,
+        root: &root,
+        edition: RustEdition::Rust2021,
+        target_triple: "x86_64-unknown-linux-gnu",
+        compilation_mode: "library",
+        cfg_source: "调用方输入",
+        cfg_complete: false,
+        cfg: &[],
+        path_mappings: &[],
+    }, ModuleBudget {
+        files: 8,
+        nodes: NonZeroU32::new(32).expect("节点预算至少为一"),
+        candidates: 16,
+    })?;
+    for module in tree.root().descendants() {
+        if let Some(definition) = module.definition() {
+            assert_eq!(definition.outline.key().version, definition.span.version());
+        }
+    }
+    Ok(())
+}
+# #[cfg(not(feature = "syntax"))]
+# fn main() {}
+```

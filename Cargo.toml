@@ -9,10 +9,11 @@ include = ["/src/**", "/tests/source.rs", "/README.md", "/LICENSE"]
 
 [features]
 # 单文件解析（single-file parsing）。
-syntax = ["dep:ra_ap_syntax"]
+syntax = ["dep:ra_ap_syntax", "dep:unicode-normalization"]
 
 [dependencies]
 ra_ap_syntax = { version = "=0.0.369", optional = true }
+unicode-normalization = { version = "0.1", default-features = false, optional = true }
 
 [lints.rust]
 # 同步释放（synchronous drop）由调用方的目标编译参数启用。
