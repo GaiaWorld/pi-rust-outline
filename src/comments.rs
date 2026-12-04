@@ -164,6 +164,7 @@ pub struct CommentOptions {
     pub max_records: usize,
     /// 输出字节上限，UTF-8 正文（含拼接的 LF）、错误消息、自定义类别及字段按实际
     /// 字节计算。每个保存的组、问题、诊断、标记、正文或原词元位置计入 24 字节。
+    /// 首个未提交组的停止位置属于控制结果（control result），不占用输出字节。
     pub max_output_bytes: usize,
 }
 
