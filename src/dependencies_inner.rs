@@ -1,8 +1,8 @@
-use std::collections::btree_map::Entry;
+use std::collections::{btree_map::Entry, BTreeSet};
 
 use ra_ap_syntax::{
-    ast::{self, HasName, HasVisibility},
-    AstNode, Edition, SourceFile, SyntaxKind, SyntaxNode, TextRange, WalkEvent,
+    ast::{self, HasArgList, HasName, HasVisibility},
+    AstNode, Edition, SourceFile, SyntaxKind, SyntaxNode, TextRange, WalkEvent, T,
 };
 
 use crate::module_tree::{ModuleActivity, ModuleDefinition, ModuleResolution};
@@ -142,6 +142,7 @@ fn collect_references(
         let mut scope = scopes.last().copied().unwrap_or_default();
         match node.kind() {
             SyntaxKind::ERROR => scope.recovered = true,
+            SyntaxKind::USE_TREE_LIST => scope.recovered |= !complete_use_group(&node),
             SyntaxKind::BLOCK_EXPR => scope.block = span_at(&source, base, node.text_range()),
             SyntaxKind::ITEM_LIST
                 if node
@@ -216,7 +217,9 @@ fn reference_parts(
                 .name_ref()
                 .and_then(|name| span_at(source, base, name.syntax().text_range()));
             let mut path = name_parts(head);
-            path.alias = alias_span(source, base, declaration.rename());
+            let rename = declaration.rename();
+            path.alias = alias_span(source, base, rename.clone());
+            path.incomplete |= rename.is_some() && path.alias.is_none();
             path.incomplete |= declaration.semicolon_token().is_none();
             (ReferenceKind::ExternCrate, path)
         }
@@ -239,7 +242,8 @@ fn reference_parts(
         SyntaxKind::ATTR => {
             let attr = ast::Attr::cast(node.clone())?;
             let mut path = single_path(source, base, Some(attr.path()?));
-            path.incomplete |= attr.r_brack_token().is_none();
+            path.incomplete |=
+                attr.r_brack_token().is_none() || !token_trees_complete(attr.syntax());
             (ReferenceKind::AttributePath, path)
         }
         SyntaxKind::PATH_META | SyntaxKind::KEY_VALUE_META | SyntaxKind::TOKEN_TREE_META => {
@@ -249,10 +253,9 @@ fn reference_parts(
                 return None;
             }
             let meta = ast::Meta::cast(node.clone())?;
-            (
-                ReferenceKind::AttributePath,
-                single_path(source, base, Some(meta.path()?)),
-            )
+            let mut path = single_path(source, base, Some(meta.path()?));
+            path.incomplete |= !token_trees_complete(&node);
+            (ReferenceKind::AttributePath, path)
         }
         SyntaxKind::MACRO_CALL => {
             let call = ast::MacroCall::cast(node.clone())?;
@@ -270,7 +273,12 @@ fn reference_parts(
                 _ => ExpansionFragment::Other,
             };
             let mut path = single_path(source, base, call.path());
-            path.incomplete |= call.token_tree().is_none();
+            path.incomplete |= call.token_tree().is_none_or(|tree| {
+                !token_trees_complete(tree.syntax())
+                    || (fragment == ExpansionFragment::Items
+                        && tree.l_curly_token().is_none()
+                        && call.semicolon_token().is_none())
+            });
             (ReferenceKind::MacroCall(fragment), path)
         }
         SyntaxKind::METHOD_CALL_EXPR => {
@@ -278,7 +286,11 @@ fn reference_parts(
             let head = call
                 .name_ref()
                 .and_then(|name| span_at(source, base, name.syntax().text_range()));
-            (ReferenceKind::MethodCall, name_parts(head))
+            let mut path = name_parts(head);
+            path.incomplete |= call
+                .arg_list()
+                .is_none_or(|list| list.r_paren_token().is_none());
+            (ReferenceKind::MethodCall, path)
         }
         _ => return None,
     };
@@ -309,14 +321,18 @@ fn use_reference(
     let star = leaf.star_token();
     let mut spans = Vec::new();
     let mut head = None;
+    let mut first_path = true;
     let mut complete = !missing_terminator;
     for tree in ancestors.into_iter().rev() {
         if let Some(path) = tree.path() {
-            if spans.is_empty() {
+            if first_path {
                 head = path_head(source, base, path.clone());
+                first_path = false;
             }
             complete &= path_complete(path.clone());
             spans.extend(span_at(source, base, path.syntax().text_range()));
+        } else if let Some(absolute) = tree.coloncolon_token() {
+            spans.extend(span_at(source, base, absolute.text_range()));
         }
         complete &= !tree
             .syntax()
@@ -327,6 +343,9 @@ fn use_reference(
         spans.extend(span_at(source, base, token.text_range()));
     }
     complete &= leaf.path().is_some() || star.is_some();
+    let rename = leaf.rename();
+    let alias = alias_span(source, base, rename.clone());
+    complete &= rename.is_none() || alias.is_some();
     Some((
         ReferenceKind::Use {
             reexport,
@@ -335,10 +354,42 @@ fn use_reference(
         PathParts {
             spans,
             head,
-            alias: alias_span(source, base, leaf.rename()),
+            alias,
             incomplete: !complete,
         },
     ))
+}
+
+// 两个相邻分支之间须有实际分隔符。各分支内部的恢复状态仍独立判断。
+fn complete_use_group(node: &SyntaxNode) -> bool {
+    let Some(list) = ast::UseTreeList::cast(node.clone()) else {
+        return false;
+    };
+    if list.r_curly_token().is_none() {
+        return false;
+    }
+    let mut needs_comma = false;
+    for element in node.children_with_tokens() {
+        match element.kind() {
+            SyntaxKind::USE_TREE if needs_comma => return false,
+            SyntaxKind::USE_TREE => needs_comma = true,
+            T![,] => needs_comma = false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn token_trees_complete(node: &SyntaxNode) -> bool {
+    node.descendants().all(|node| {
+        if let Some(tree) = ast::TokenTree::cast(node.clone()) {
+            (tree.l_paren_token().is_some() && tree.r_paren_token().is_some())
+                || (tree.l_brack_token().is_some() && tree.r_brack_token().is_some())
+                || (tree.l_curly_token().is_some() && tree.r_curly_token().is_some())
+        } else {
+            node.kind() != SyntaxKind::ERROR
+        }
+    })
 }
 
 fn single_path(source: &SourceText, base: u32, path: Option<ast::Path>) -> PathParts {
@@ -392,7 +443,9 @@ fn path_complete(mut path: ast::Path) -> bool {
         let qualifier = path.qualifier();
         let has_name = segment.name_ref().is_some();
         let anchor = qualifier.is_none()
-            && matches!(segment.kind(), Some(ast::PathSegmentKind::Type { .. }));
+            && segment
+                .type_anchor()
+                .is_some_and(|anchor| anchor_complete(anchor.syntax()));
         if !(has_name || anchor)
             || path
                 .syntax()
@@ -404,6 +457,19 @@ fn path_complete(mut path: ast::Path) -> bool {
         let Some(next) = qualifier else { return true };
         path = next;
     }
+}
+
+fn anchor_complete(node: &SyntaxNode) -> bool {
+    node.descendants().all(|node| match node.kind() {
+        SyntaxKind::ERROR => false,
+        SyntaxKind::PATH => ast::Path::cast(node).is_some_and(|path| path.segment().is_some()),
+        SyntaxKind::TYPE_ANCHOR => ast::TypeAnchor::cast(node).is_some_and(|anchor| {
+            anchor.self_ty().is_some()
+                && anchor.r_angle_token().is_some()
+                && (anchor.as_token().is_none() || anchor.trait_().is_some())
+        }),
+        _ => true,
+    })
 }
 
 fn span_at(source: &SourceText, base: u32, range: TextRange) -> Option<SourceSpan> {
@@ -422,6 +488,7 @@ fn contains_span(outer: SourceSpan, inner: SourceSpan) -> bool {
         && outer.start_byte() <= inner.start_byte()
         && outer.end_byte() >= inner.end_byte()
 }
+
 impl<'a> SourceReference<'a> {
     fn kind_inner(&self) -> ReferenceKind {
         self.file.records[self.index].kind
@@ -582,11 +649,12 @@ impl<'a> CrateDependencies<'a> {
                 }
             }
         }
+        let mut covered = BTreeSet::new();
         for (index, &coverage) in facts.coverage.iter().enumerate() {
             let (module, definition) = result
                 .active_definition(coverage.module)
                 .map_err(|_| DependencyError::Coverage(index))?;
-            let (source, extent) = if let Some(call) = coverage.expansion {
+            let (call, source, extent) = if let Some(call) = coverage.expansion {
                 let key = result
                     .call_key(coverage.module, call)
                     .map_err(|_| DependencyError::Coverage(index))?;
@@ -595,9 +663,13 @@ impl<'a> CrateDependencies<'a> {
                     .get(&key)
                     .ok_or(DependencyError::Coverage(index))?
                     .0;
-                (expansion.generated_source, expansion.generated_span)
+                (
+                    Some(key.1),
+                    expansion.generated_source,
+                    expansion.generated_span,
+                )
             } else {
-                (definition.outline.source(), definition.span)
+                (None, definition.outline.source(), definition.span)
             };
             if coverage.origin.is_empty()
                 || !contains_span(extent, coverage.span)
@@ -605,7 +677,9 @@ impl<'a> CrateDependencies<'a> {
             {
                 return Err(DependencyError::Coverage(index));
             }
-            result.coverage.entry(module).or_default().push(coverage);
+            if covered.insert((module, call, span_pair(coverage.span), coverage.origin)) {
+                result.coverage.entry(module).or_default().push(coverage);
+            }
         }
         for (&(module, call, index), &(binding, _, _)) in &result.bindings {
             if let ReferenceBinding::External(external) = binding {

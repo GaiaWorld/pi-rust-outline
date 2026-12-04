@@ -12,7 +12,7 @@
 
 ## Cargo 功能开关（feature）
 
-默认构建提供文件清单（inventory）、源码输入和文件内容提交（file content submission）。启用 `syntax` 功能开关（feature）可使用单文件解析（single-file parsing）、单文件大纲（file outline）、目录大纲（directory outline）、逻辑模块树（logical module tree）和注释提取（comment extraction）。固定版 `ra_ap_syntax 0.0.369` 解析器（parser）要求 Rust 1.98 或更高版本。
+默认构建提供文件清单（inventory）、源码输入和文件内容提交（file content submission）。启用 `syntax` 功能开关（feature）可使用单文件解析（single-file parsing）、单文件大纲（file outline）、目录大纲（directory outline）、逻辑模块树（logical module tree）、注释提取（comment extraction）及外部库依赖（external crate dependency）查询。固定版 `ra_ap_syntax 0.0.369` 解析器（parser）要求 Rust 1.98 或更高版本。
 
 启用 `syntax` 时，在最终应用的 `Cargo.toml` 中使用以下配置。
 
@@ -450,4 +450,39 @@ assert_eq!(entry.syntax(&parsed).unwrap().kind_name(), "USE_TREE");
 # Ok::<(), pi_rust_outline::source::SourceInputError>(())
 ```
 
-针对 `ModuleTree` 调用 `CrateDependencies::capture` 可补充 Cargo 声明、宿主确认的绑定、检查范围和生成源码（generated source）。`references` 读取模块自己的源码引用，`external_crates` 及 `references_to` 查询实际确认的外部库。某个宏或属性尚未提供生成资料时，`expansion` 会返回 `Ok(None)`。若需索引生成的表达式，可用 `FileReferences::from_fragment` 保留其在原生成文件中的位置。
+针对 `ModuleTree` 调用 `CrateDependencies::capture` 可补充 Cargo 声明、宿主确认的绑定、检查范围和生成源码（generated source）。用于捕获的索引要从当前目录捕获中最近成功发布的同一份 Rust 原文和相同 Rust 版本（edition）建立。提交绑定时使用当前树的模块实例，以及交给捕获的同一 `FileReferences` 对象中的引用。给生成片段提交绑定时还要传入对应的原调用。`references` 读取模块自己的源码引用，`external_crates` 及 `references_to` 查询实际确认的外部库。某个宏或属性尚未提供生成资料时，`expansion` 会返回 `Ok(None)`。若需索引生成的表达式，可用 `FileReferences::from_fragment` 保留其在原生成文件中的位置。
+
+确认关系只适用于当前树中已激活且解析完成的模块实例（module instance）。查询传入其他树、未能使用的模块或不属于该模块的引用时，返回相应的 `DependencyError`。合格的引用尚无绑定时，`binding` 返回 `Ok(None)`。捕获结果借用树、声明、索引和证据中的原文。用下例传入宿主已经确认的结果。
+
+```rust
+# #[cfg(feature = "syntax")]
+# {
+use pi_rust_outline::dependencies::{
+    CrateDependencies, DependencyError, DependencyEvidence, DependencyFacts, ExternalCrate,
+    ReferenceBinding, SourceReference,
+};
+use pi_rust_outline::module_tree::ModuleNode;
+
+fn count_confirmed<'a>(
+    tree: &'a pi_rust_outline::module_tree::ModuleTree<'a>,
+    module: ModuleNode<'a>,
+    reference: SourceReference<'a>,
+    package_id: &'a str,
+) -> Result<usize, DependencyError> {
+    let external = ExternalCrate::Package(package_id);
+    let bindings = [DependencyEvidence {
+        module,
+        reference,
+        expansion: None,
+        binding: ReferenceBinding::External(external),
+        origin: "宿主编译记录",
+    }];
+    let deps = CrateDependencies::capture(tree, &[], [reference.file()], DependencyFacts {
+        bindings: &bindings,
+        ..DependencyFacts::default()
+    })?;
+    Ok(deps.references_to(module, external)?.count())
+}
+# let _ = count_confirmed;
+# }
+```

@@ -199,6 +199,17 @@ fn test_lexical_references_follow_ast_roles_and_original_ranges() {
     assert!(list[1].syntax(&foreign).is_none());
     let other_edition = ParsedFile::parse(Arc::clone(&source), RustEdition::Rust2015);
     assert!(references.in_syntax(&other_edition.root()).is_none());
+
+    let group = ParsedFile::parse(make_source(2, "use ::{std::io, core::fmt};"), EDITION);
+    let group = FileReferences::from_syntax(&group);
+    let paths = group.references().map(parts).collect::<Vec<_>>();
+    assert_eq!(paths, [vec!["::", "std::io"], vec!["::", "core::fmt"]]);
+    assert_eq!(
+        group
+            .source()
+            .slice(group.references().next().unwrap().head().unwrap()),
+        Some("std")
+    );
 }
 
 // @trace 2
@@ -333,6 +344,38 @@ fn test_cargo_declarations_and_confirmed_bindings_remain_independent() {
 /// 明确拒绝异源、作用域错置、恢复中的引用和冲突的证据。
 #[test]
 fn test_invalid_and_conflicting_inputs_never_publish_partial_evidence() {
+    let malformed = ParsedFile::parse(
+        make_source(2, "use pkg::Thing as ; extern crate other as ;"),
+        EDITION,
+    );
+    let malformed = FileReferences::from_syntax(&malformed);
+    assert_eq!(malformed.references().count(), 2);
+    assert!(malformed
+        .references()
+        .all(|reference| reference.alias().is_none() && reference.recovered()));
+
+    for (text, reference) in [
+        ("use pkg::{One;", "One"),
+        ("use pkg::{One Two};", "Two"),
+        ("pkg::expand!(", "pkg::expand!("),
+        ("pkg::expand!([) ]);", "pkg::expand!([)"),
+        ("pkg::expand!()", "pkg::expand!()"),
+        ("fn f() { <Ty as >::get(); }", "<Ty as >::get"),
+        (
+            "fn f() { <Ty as dep::Trait::>::get(); }",
+            "<Ty as dep::Trait::>::get",
+        ),
+    ] {
+        let parsed = ParsedFile::parse(make_source(3, text), EDITION);
+        assert!(!parsed.diagnostics().is_empty(), "{text}");
+        let references = FileReferences::from_syntax(&parsed);
+        let candidate = references
+            .references()
+            .find(|entry| raw(*entry).starts_with(reference))
+            .unwrap();
+        assert!(candidate.recovered(), "{text}: {}", raw(candidate));
+    }
+
     let text = "mod inner { use pkg::Thing; }\nuse broken::;\n";
     let (inventory, session) = capture_input(&[(1, "lib.rs", text)]);
     let sources = ModuleSources::capture(&inventory, &session, []).unwrap();
@@ -618,12 +661,20 @@ fn test_generated_expression_and_host_coverage_are_scoped_to_the_call() {
             second: 1
         })
     );
-    let coverage = [EvidenceCoverage {
+    let first_coverage = EvidenceCoverage {
         module: tree.root(),
         expansion: Some(call),
         span,
         origin: "compile",
-    }];
+    };
+    let coverage = [
+        first_coverage,
+        EvidenceCoverage {
+            origin: "another check",
+            ..first_coverage
+        },
+        first_coverage,
+    ];
     let from_build = [GeneratedFileEvidence {
         path: &path,
         source,
@@ -656,6 +707,13 @@ fn test_generated_expression_and_host_coverage_are_scoped_to_the_call() {
     assert_eq!(
         deps.coverage(tree.root()).unwrap().next().unwrap().span,
         span
+    );
+    assert_eq!(
+        deps.coverage(tree.root())
+            .unwrap()
+            .map(|coverage| coverage.origin)
+            .collect::<Vec<_>>(),
+        ["compile", "another check"]
     );
     let found = deps
         .binding(tree.root(), generated, Some(call))
