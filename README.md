@@ -537,9 +537,7 @@ fn changed(before: &ParsedFile, after: &ParsedFile) -> usize {
 
 打开 `syntax` 后，用实际语法元素、文件大纲、目录条目或逻辑模块作为起点。每次可以组合多个选区并选择 ASCII 或 UTF-8 以及详细程度。默认仅显示主要结构。选择完整模式可读取词元、签名和诊断。每行以 LF 结束。用 `limit()` 区分完整结果和已经达到限制的结果。
 
-此示例处于骨架验证阶段，仅编译。
-
-```rust,no_run
+```rust
 # #[cfg(feature = "syntax")]
 # {
 use pi_rust_outline::diagram::{DiagramOptions, DiagramRoot, DiagramStyle, TextDiagram};
