@@ -1,6 +1,6 @@
 # pi-rust-outline
 
-本库的目标是生成和比较 Rust 源码的具体语法树（CST）和模块大纲（module outline）。当前版本提供文件清单（inventory）、整文件和分块接收、逐文件发布、UTF-8 编码（encoding）校验、源码位置（source span）读取、单文件解析（single-file parsing）和单文件大纲（file outline）。
+本库的目标是生成和比较 Rust 源码的具体语法树（CST）和模块大纲（module outline）。当前版本提供文件清单（inventory）、整文件和分块接收、逐文件发布、UTF-8 编码（encoding）校验及源码位置（source span）读取。可生成单文件解析（single-file parsing）结果、单文件大纲（file outline）、目录大纲（directory outline）和逻辑模块树（logical module tree）。
 
 目标平台为 Linux、Windows、Android 和 `wasm32-unknown-unknown`。本库使用 Rust 2021。源码输入和单文件解析（single-file parsing）已使用默认工具链（toolchain）的 `rustc 1.99.0-nightly (eff8269f7)`，在 Linux、Windows 原生环境和浏览器专用工作线程（Dedicated Web Worker）通过运行测试。最低支持 Rust 版本（MSRV）随发布验证（release verification）确定。
 
@@ -12,7 +12,7 @@
 
 ## Cargo 功能开关（feature）
 
-默认构建提供文件清单（inventory）、源码输入和文件内容提交（file content submission）。启用 `syntax` 功能开关（feature）可使用单文件解析（single-file parsing）、单文件大纲（file outline）和目录大纲（directory outline），依赖固定版 `ra_ap_syntax 0.0.369`。解析器（parser）要求 Rust 1.98 或更高版本。
+默认构建提供文件清单（inventory）、源码输入和文件内容提交（file content submission）。启用 `syntax` 功能开关（feature）可使用单文件解析（single-file parsing）、单文件大纲（file outline）、目录大纲（directory outline）和逻辑模块树（logical module tree）。固定版 `ra_ap_syntax 0.0.369` 解析器（parser）要求 Rust 1.98 或更高版本。
 
 启用 `syntax` 时，在最终应用的 `Cargo.toml` 中使用以下配置。
 
@@ -327,6 +327,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 ## 逻辑模块树（logical module tree）
+
+启用 `syntax` 功能开关（feature）后，可直接提交根文件、清单及相应 Rust 源码。构建规则以调用方给出的条件配置和路径映射为准。
 
 用 `ModuleSources::capture` 在同一份清单和会话上捕获模块源码（module sources）。每次 `ModuleTree::build` 消费一个构建上下文（build context），以指定根、Rust 版本（edition）及条件配置构建一棵树。相同的捕获可供多个编译实例（crate instance）使用，并可同时查看目录大纲（directory outline）。模块实例（module instance）可读取其原声明、路径候选（path candidate）及已有定义。
 

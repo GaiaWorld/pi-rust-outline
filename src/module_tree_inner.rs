@@ -226,6 +226,7 @@ struct Configuration<'a> {
     cfg: BTreeMap<String, BTreeMap<Option<&'a str>, (usize, bool)>>,
     mappings: BTreeMap<&'a VirtualPath, BTreeMap<&'a str, (usize, &'a VirtualPath)>>,
     complete: bool,
+    edition: Edition,
 }
 
 impl<'a> Configuration<'a> {
@@ -295,6 +296,7 @@ impl<'a> Configuration<'a> {
             cfg,
             mappings,
             complete: context.cfg_complete,
+            edition,
         })
     }
 
@@ -445,10 +447,23 @@ impl Attributes {
                 continue;
             };
             let span = source_span(source, attribute.syntax().text_range());
+            if attribute.r_brack_token().is_none() || has_error_child(attribute.syntax()) {
+                match meta.simple_name().as_deref().map(without_raw_prefix) {
+                    Some("cfg" | "cfg_attr") => output.condition.apply(Truth::True, Err(()), span),
+                    Some("path") if include_paths && output.allow_default => {
+                        if let Some(span) = span {
+                            output.paths.push(PathAttribute::Invalid(span));
+                        }
+                        output.allow_default = false;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             pending.push((Truth::True, meta));
             while let Some((guard, meta)) = pending.pop() {
                 // 条件属性保留源码顺序。未知分支只贡献可能的状态与首个路径选择。
-                match meta {
+                match typed_control_meta(meta, configuration.edition) {
                     ast::Meta::CfgAttrMeta(nested) => {
                         let condition = cfg_predicate(nested.cfg_predicate(), configuration);
                         if nested.l_paren_token().is_none()
@@ -481,7 +496,7 @@ impl Attributes {
                     other => match other.simple_name().as_deref().map(without_raw_prefix) {
                         Some("cfg" | "cfg_attr") => output.condition.apply(guard, Err(()), span),
                         Some("path") if include_paths && output.allow_default => {
-                            if let Some(path) = path_string(other) {
+                            if let Some(path) = path_string(other, configuration.edition) {
                                 output.paths.push(PathAttribute::Request(path));
                             } else if let Some(span) = span {
                                 output.paths.push(PathAttribute::Invalid(span));
@@ -502,7 +517,45 @@ impl Attributes {
     }
 }
 
-fn path_string(meta: ast::Meta) -> Option<String> {
+fn typed_control_meta(meta: ast::Meta, edition: Edition) -> ast::Meta {
+    let ast::Meta::TokenTreeMeta(raw) = &meta else {
+        return meta;
+    };
+    if !matches!(meta.simple_name().as_deref(), Some("r#cfg" | "r#cfg_attr")) {
+        return meta;
+    }
+    let Some(arguments) = raw.token_tree() else {
+        return meta;
+    };
+    if arguments.l_paren_token().is_none() || arguments.r_paren_token().is_none() {
+        return meta;
+    }
+    // Rust 接受原始标识符（raw identifier）拼写的内置属性。固定解析器把它放在
+    // 词元树中。只将该属性片段的相关标识符交回同一解析器的类型化入口，字符串照录。
+    let mut input = String::from("#[");
+    for token in raw
+        .syntax()
+        .descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+    {
+        let text = token.text();
+        if matches!(text, "r#cfg" | "r#cfg_attr") {
+            input.push_str(without_raw_prefix(text));
+        } else {
+            input.push_str(text);
+        }
+    }
+    input.push_str("] mod item {}");
+    ast::SourceFile::parse(&input, edition)
+        .tree()
+        .syntax()
+        .children()
+        .find_map(ast::Module::cast)
+        .and_then(|module| module.attrs().next()?.meta())
+        .unwrap_or(meta)
+}
+
+fn path_string(meta: ast::Meta, edition: Edition) -> Option<String> {
     let ast::Meta::KeyValueMeta(value) = meta else {
         return None;
     };
@@ -515,7 +568,68 @@ fn path_string(meta: ast::Meta) -> Option<String> {
     let ast::LiteralKind::String(string) = literal.kind() else {
         return None;
     };
-    Some(string.value().ok()?.into_owned())
+    Some(decoded_string(&string, edition)?.into_owned())
+}
+
+fn decoded_string(string: &ast::String, edition: Edition) -> Option<Cow<'_, str>> {
+    let (opening, remainder) = string.text().split_once('"')?;
+    let (_, closing) = remainder.rsplit_once('"')?;
+    // 上游解码返回引号内的内容。Rust 条件值与路径均要求结束引号和定界符后
+    // 没有字面量后缀（literal suffix）。原始字符串的 # 必须成对。
+    if opening.strip_prefix('r').unwrap_or(opening) != closing {
+        return None;
+    }
+    let mut text = Cow::Borrowed(string.text());
+    if text.contains("\r\n") {
+        // Rust 在词法分析前归一化原文的 CRLF，转义产生的字符不受影响。
+        text = Cow::Owned(text.replace("\r\n", "\n"));
+    }
+    if text.contains('\r') {
+        return None;
+    }
+    if !opening.starts_with('r') && text.contains("\\\n") {
+        // 编译器允许续行并跳过之后的 ASCII 空白。先消化续行，再复用上游的转义解码。
+        // 这里的改写只用于字面量取值，源码位置始终指向原文。
+        text = Cow::Owned(without_string_continuations(&text));
+    }
+    match text {
+        Cow::Borrowed(_) => string.value().ok(),
+        Cow::Owned(text) => {
+            let ast::Expr::Literal(literal) = ast::Expr::parse(&text, edition).tree() else {
+                return None;
+            };
+            let ast::LiteralKind::String(token) = literal.kind() else {
+                return None;
+            };
+            Some(Cow::Owned(token.value().ok()?.into_owned()))
+        }
+    }
+}
+
+fn without_string_continuations(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            output.push(character);
+            continue;
+        }
+        match chars.next() {
+            Some('\n') => {
+                while chars
+                    .peek()
+                    .is_some_and(|next| matches!(next, ' ' | '\n' | '\t'))
+                {
+                    chars.next();
+                }
+            }
+            escaped => {
+                output.push('\\');
+                output.extend(escaped);
+            }
+        }
+    }
+    output
 }
 
 fn cfg_predicate(
@@ -542,10 +656,15 @@ fn cfg_predicate(
                 if composite.l_paren_token().is_none()
                     || composite.r_paren_token().is_none()
                     || has_error_child(composite.syntax())
+                    || !has_cfg_separators(composite.syntax())
                 {
                     return Err(());
                 }
-                let operator = match composite.keyword().as_ref().map(|token| token.text()) {
+                let operator = match composite
+                    .keyword()
+                    .as_ref()
+                    .map(|token| without_raw_prefix(token.text()))
+                {
                     Some("all") => Operator::All,
                     Some("any") => Operator::Any,
                     Some("not") => Operator::Not,
@@ -590,20 +709,32 @@ fn cfg_atom(atom: ast::CfgAtom, configuration: &Configuration<'_>) -> Result<Tru
         return Ok(Truth::False);
     }
     let name = atom.ident_token().ok_or(())?;
-    let value = if atom.eq_token().is_some() {
+    if atom.eq_token().is_some() {
         let value = ast::String::cast(atom.string_token().ok_or(())?).ok_or(())?;
-        return Ok(
-            configuration.setting(name.text(), Some(value.value().map_err(|_| ())?.as_ref()))
-        );
+        let decoded = decoded_string(&value, configuration.edition).ok_or(())?;
+        Ok(configuration.setting(name.text(), Some(decoded.as_ref())))
     } else {
-        None
-    };
-    Ok(configuration.setting(name.text(), value))
+        Ok(configuration.setting(name.text(), None))
+    }
 }
 
 fn has_error_child(node: &SyntaxNode) -> bool {
     node.children()
         .any(|child| child.kind() == SyntaxKind::ERROR)
+}
+
+fn has_cfg_separators(node: &SyntaxNode) -> bool {
+    let mut needs_predicate = true;
+    for child in node.children_with_tokens() {
+        if child.kind() == SyntaxKind::COMMA || child.as_node().is_some() {
+            // 解析恢复（error recovery）仍可保留相邻谓词。缺逗号的属性须记录格式错误。
+            if needs_predicate != child.as_node().is_some() {
+                return false;
+            }
+            needs_predicate = !needs_predicate;
+        }
+    }
+    true
 }
 
 fn source_span(source: &SourceText, range: TextRange) -> Option<SourceSpan> {
@@ -654,6 +785,7 @@ impl FileEvidence {
             block: Option<SourceSpan>,
             condition: Condition,
             recovered: bool,
+            associated_items: bool,
         }
 
         let source = outline.source();
@@ -673,6 +805,7 @@ impl FileEvidence {
             block: None,
             condition: Condition::TRUE,
             recovered: false,
+            associated_items: false,
         }];
         // 单文件大纲（file outline）和具体语法树（CST）都按语法先序访问模块。用范围
         // 核对对应位置，序号只指向该文件同源大纲中的原声明。
@@ -688,6 +821,14 @@ impl FileEvidence {
             let mut enclosing = *ancestors.last().expect("语法遍历的进入与离开成对出现");
             if node.kind() == SyntaxKind::BLOCK_EXPR {
                 enclosing.block = source_span(source, node.text_range());
+                enclosing.associated_items = false;
+            } else if matches!(
+                node.kind(),
+                SyntaxKind::ASSOC_ITEM_LIST | SyntaxKind::EXTERN_ITEM_LIST
+            ) {
+                // 解析器可在只允许关联项或外部项的位置保留模块节点。记录原声明，
+                // 并保护同名的合法模块。方法体内有自己的块作用域（block scope）。
+                enclosing.associated_items = true;
             } else if node.kind() == SyntaxKind::ERROR {
                 enclosing.recovered = true;
                 if node
@@ -744,7 +885,7 @@ impl FileEvidence {
                     block: enclosing.block,
                     attributes,
                     body,
-                    recovered: enclosing.recovered,
+                    recovered: enclosing.recovered || enclosing.associated_items,
                 });
                 if let ModuleBody::Inline { scope, .. } = body {
                     // 父模块的激活由构建过程处理。内联体的后代只附加自己的条件及词法容器。
@@ -937,7 +1078,7 @@ impl<'a> Build<'a> {
             }
             return;
         }
-        self.reject_duplicates(&expandable);
+        self.reject_duplicates(self.children[parent].clone());
         for (index, next) in expandable.into_iter().rev() {
             if self.tree.records[index].resolution == ModuleResolution::Resolved {
                 work.push(BuildStep::Expand(index, next));
@@ -945,11 +1086,14 @@ impl<'a> Build<'a> {
         }
     }
 
-    fn reject_duplicates(&mut self, expandable: &[(usize, Expansion)]) {
+    fn reject_duplicates(&mut self, siblings: Range<usize>) {
         let mut names = BTreeMap::new();
         let mut duplicates = Vec::new();
-        for (index, _) in expandable {
-            let record = &self.tree.records[*index];
+        for index in siblings {
+            let record = &self.tree.records[index];
+            if record.activity != ModuleActivity::Active || record.definition.is_none() {
+                continue;
+            }
             let Some(name) = self.tree.name_at(record) else {
                 continue;
             };
@@ -958,16 +1102,19 @@ impl<'a> Build<'a> {
                 .map(|span| (span.start_byte(), span.end_byte()));
             match names.entry((block, name)) {
                 Entry::Vacant(slot) => {
-                    slot.insert(*index);
+                    slot.insert(index);
                 }
                 Entry::Occupied(slot) => {
                     duplicates.push(*slot.get());
-                    duplicates.push(*index);
+                    duplicates.push(index);
                 }
             }
         }
         for index in duplicates {
-            self.tree.records[index].resolution = ModuleResolution::DuplicateName;
+            // 已解析到的循环定义也参与同名核对，原有独立错误仍可读取。
+            if self.tree.records[index].resolution == ModuleResolution::Resolved {
+                self.tree.records[index].resolution = ModuleResolution::DuplicateName;
+            }
         }
     }
 
@@ -999,6 +1146,15 @@ impl<'a> Build<'a> {
             record.resolution = ModuleResolution::IncompleteSyntax;
             return None;
         }
+        if let ModuleBody::Inline { scope, span, .. } = declaration.body {
+            // 内联定义已在本文件内，明确为假的内层条件可在外层条件未知时阻止展开。
+            if evidence.scopes[scope].condition.truth == Truth::False {
+                record.definition = span;
+                record.resolution = ModuleResolution::Resolved;
+                record.activity = ModuleActivity::Inactive;
+                return None;
+            }
+        }
         let restricted = parent.directory.restricted || declaration.block != scope.enclosing_block;
         let path = attributes.definite_path();
         if condition.truth == Truth::Unknown || (path.is_none() && !attributes.paths.is_empty()) {
@@ -1024,6 +1180,7 @@ impl<'a> Build<'a> {
                     return None;
                 }
                 let directory = if let Some(explicit) = explicit {
+                    let candidate_index = self.tree.candidates.len();
                     let result = self.candidate(
                         &parent.directory.directory,
                         explicit,
@@ -1035,7 +1192,12 @@ impl<'a> Build<'a> {
                         record.activity = ModuleActivity::Pending;
                         return None;
                     }
-                    let path = self.tree.candidates.last()?.path.clone()?;
+                    if matches!(result, Ok(InventoryLookup::OutsideRoots)) {
+                        record.resolution = ModuleResolution::OutsideRoots;
+                        record.activity = ModuleActivity::Pending;
+                        return None;
+                    }
+                    let path = self.tree.candidates[candidate_index].path.clone()?;
                     ModuleDirectory {
                         directory: path,
                         relative: None,

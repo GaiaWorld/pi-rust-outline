@@ -97,7 +97,7 @@ fn test_shared_capture_retains_original_outline_across_targets() {
         [file(root.relative(), 1), file(integration.relative(), 2)],
         [path("")],
     );
-    publish(&mut input, 2, 0, "mod integration {}\n");
+    publish(&mut input, 2, 0, "#![cfg(enabled)]\nmod integration {}\n");
     let source = publish(&mut input, 1, 0, "#[cfg(enabled)] mod gated {}\n");
     let outline = Arc::new(FileOutline::parse(
         Arc::clone(&source),
@@ -127,6 +127,7 @@ fn test_shared_capture_retains_original_outline_across_targets() {
         BuildContext {
             crate_instance_id: 2,
             edition: RustEdition::Rust2024,
+            cfg: &cfg,
             ..context(&integration)
         },
         budget(),
@@ -156,6 +157,14 @@ fn test_shared_capture_retains_original_outline_across_targets() {
         other.root().definition().unwrap().outline.key().edition,
         RustEdition::Rust2024
     );
+    let disabled_root = ModuleTree::build(&captured, context(&integration), budget()).unwrap();
+    assert_eq!(disabled_root.root().activity(), ModuleActivity::Inactive);
+    assert_eq!(
+        disabled_root.root().resolution(),
+        ModuleResolution::Resolved
+    );
+    assert!(disabled_root.root().definition().is_some());
+    assert!(disabled_root.root().children().next().is_none());
 }
 
 // @trace 2
@@ -176,6 +185,11 @@ fn test_capture_rejects_foreign_inventory_and_source() {
         Err(DirectoryOutlineError::SourceMismatch { .. })
     ));
     let (empty, input) = session([], []);
+    let (foreign_empty, _) = session([], []);
+    assert!(matches!(
+        ModuleSources::capture(&foreign_empty, &input, []),
+        Err(DirectoryOutlineError::InventoryMismatch)
+    ));
     let capture = ModuleSources::capture(&empty, &input, []).unwrap();
     assert!(capture.directory().roots().next().is_none());
     let absent = path("absent.rs");
@@ -259,6 +273,29 @@ fn test_layout_traversal_and_bidirectional_locations() {
     };
     assert_eq!(names(candidates), ["foo"]);
     assert!(tree.limit_reached().is_none());
+
+    let mut ordered = SourceSession::new(Arc::clone(&inventory), 4096);
+    for (index, (_, text)) in files.iter().enumerate() {
+        publish(&mut ordered, index as u64, 0, text);
+    }
+    let second = ModuleSources::capture(&inventory, &ordered, []).unwrap();
+    let rebuilt = ModuleTree::build(&second, context(&root), budget()).unwrap();
+    assert_eq!(names(rebuilt.nodes()), names(tree.nodes()));
+    for (first, second) in tree.nodes().zip(rebuilt.nodes()) {
+        assert_eq!(first.resolution(), second.resolution());
+        assert_eq!(
+            first.declaration().and_then(|node| node.span()),
+            second.declaration().and_then(|node| node.span())
+        );
+        assert_eq!(
+            first
+                .definition()
+                .map(|definition| (definition.path, definition.span)),
+            second
+                .definition()
+                .map(|definition| (definition.path, definition.span)),
+        );
+    }
 }
 
 // @trace 4
@@ -271,7 +308,9 @@ fn test_path_candidates_keep_inventory_evidence() {
             file(root.relative(), 1),
             file("src/partial.rs", 2),
             file("src/clash.rs", 3),
-            file("src/clash/mod.rs", 4),
+            InventoryEntry::Directory {
+                path: path("src/clash/mod.rs"),
+            },
             InventoryEntry::Directory {
                 path: path("src/reject.rs"),
             },
@@ -429,6 +468,8 @@ fn test_cfg_and_nested_cfg_attr_choose_only_proven_branches() {
         #[cfg(all(unknown, off))] mod excluded;
         #[cfg(any(unknown, yes))] mod enabled {}
         #[cfg_attr(unknown, cfg(true))] mod unaffected {}
+        #[cfg(all())] mod all_empty {}
+        #[cfg(any())] mod any_empty;
         #[cfg(not(false))] mod negated {}
         #[cfg_attr(yes, cfg_attr(yes, path = "chosen.rs"))]
         #[path] mod chosen;
@@ -466,6 +507,14 @@ fn test_cfg_and_nested_cfg_attr_choose_only_proven_branches() {
     assert_eq!(excluded.activity(), ModuleActivity::Inactive);
     assert_eq!(excluded.resolution(), ModuleResolution::NotEvaluated);
     assert!(excluded.candidates().next().is_none());
+    assert_eq!(
+        module(&tree, "any_empty").activity(),
+        ModuleActivity::Inactive
+    );
+    assert_eq!(
+        module(&tree, "all_empty").activity(),
+        ModuleActivity::Active
+    );
     for name in ["enabled", "negated", "unaffected", "chosen"] {
         assert_eq!(
             module(&tree, name).activity(),
@@ -477,11 +526,10 @@ fn test_cfg_and_nested_cfg_attr_choose_only_proven_branches() {
     let undecided = module(&tree, "undecided");
     assert_eq!(undecided.activity(), ModuleActivity::Pending);
     assert_eq!(undecided.resolution(), ModuleResolution::NotEvaluated);
-    let mut requests = undecided
+    let requests = undecided
         .candidates()
         .map(|candidate| candidate.requested)
         .collect::<Vec<_>>();
-    requests.sort_unstable();
     assert_eq!(requests, ["chosen.rs", "undecided.rs", "undecided/mod.rs"]);
     assert!(undecided.definition().is_none());
     let inner = module(&tree, "inner");
@@ -536,6 +584,7 @@ fn test_explicit_cross_root_mappings_and_candidate_deduplication() {
         #[path = r"C:\host\chosen.rs"] mod external;
         #[path = "../unknown.rs"] mod needs;
         #[path = "outside"] mod out;
+        #[path = "outside"] mod out_inline { mod unused {} }
         #[path = "nul\0.rs"] mod invalid;
         mod clash;
     "#,
@@ -588,6 +637,10 @@ fn test_explicit_cross_root_mappings_and_candidate_deduplication() {
         module(&tree, "out").resolution(),
         ModuleResolution::OutsideRoots
     );
+    let out_inline = module(&tree, "out_inline");
+    assert_eq!(out_inline.resolution(), ModuleResolution::OutsideRoots);
+    assert!(out_inline.definition().is_some());
+    assert!(out_inline.children().next().is_none());
     assert_eq!(
         module(&tree, "invalid").resolution(),
         ModuleResolution::InvalidPath
@@ -620,6 +673,8 @@ fn test_lexical_containers_recovery_and_original_names() {
                 { mod recovered; }\n\
                 mod Cafe\u{301} { mod child; }\n\
                 mod café;\n\
+                trait Example { mod permitted {} fn method() { mod method_scope {} } }\n\
+                mod permitted { mod intact {} }\n\
                 mod dup {} mod dup { mod unexpanded {} }\n";
     publish(&mut input, 1, 0, text);
     publish(&mut input, 2, 0, "");
@@ -671,6 +726,18 @@ fn test_lexical_containers_recovery_and_original_names() {
         module(&tree, "café").resolution(),
         ModuleResolution::InvalidPath
     );
+    let legal = tree
+        .nodes()
+        .filter(|node| node.name() == Some("permitted"))
+        .collect::<Vec<_>>();
+    assert_eq!(legal.len(), 2);
+    assert_eq!(legal[0].resolution(), ModuleResolution::IncompleteSyntax);
+    assert!(legal[0].declaration().is_some());
+    assert_eq!(names(legal[1].children()), ["intact"]);
+    assert_eq!(
+        module(&tree, "method_scope").resolution(),
+        ModuleResolution::Resolved
+    );
     let duplicates = tree
         .nodes()
         .filter(|node| node.name() == Some("dup"))
@@ -702,7 +769,7 @@ fn test_cycles_only_cut_ancestor_edges_and_reuse_sibling_files() {
         &mut input,
         2,
         0,
-        r#"#[path = "lib.rs"] mod back; mod separate {}"#,
+        r#"#[path = "lib.rs"] mod back; mod separate {} mod back { mod hidden {} }"#,
     );
     let sources = ModuleSources::capture(&inventory, &input, []).unwrap();
     let tree = ModuleTree::build(
@@ -717,7 +784,7 @@ fn test_cycles_only_cut_ancestor_edges_and_reuse_sibling_files() {
     assert!(tree.limit_reached().is_none());
     assert_eq!(
         names(tree.nodes()),
-        ["", "left", "back", "separate", "right", "back", "separate"]
+        ["", "left", "back", "separate", "back", "right", "back", "separate", "back"]
     );
     let left = module(&tree, "left");
     let right = module(&tree, "right");
@@ -725,10 +792,17 @@ fn test_cycles_only_cut_ancestor_edges_and_reuse_sibling_files() {
         left.definition().unwrap().outline,
         right.definition().unwrap().outline
     ));
-    for node in tree.nodes().filter(|node| node.name() == Some("back")) {
-        assert_eq!(node.resolution(), ModuleResolution::Cycle);
-        assert!(node.content().is_some());
-        assert!(node.children().next().is_none());
+    for parent in [left, right] {
+        let duplicate = parent
+            .children()
+            .filter(|node| node.name() == Some("back"))
+            .collect::<Vec<_>>();
+        assert_eq!(duplicate[0].resolution(), ModuleResolution::Cycle);
+        assert_eq!(duplicate[1].resolution(), ModuleResolution::DuplicateName);
+        for node in duplicate {
+            assert!(node.content().is_some());
+            assert!(node.children().next().is_none());
+        }
     }
 }
 
@@ -957,4 +1031,136 @@ fn test_invalid_input_precedes_tree_construction() {
         fifth.unwrap(),
         ModuleBuildError::InvalidPathMapping { index: 1 }
     );
+}
+
+// @trace 12
+/// 检查控制属性（attribute）的实际 Rust 字符串格式和内外条件组合。
+#[test]
+fn test_rejects_literal_suffixes_and_proves_inline_inactivity() {
+    let root = path("src/lib.rs");
+    let (inventory, mut input) = session(
+        [file(root.relative(), 1), file("src/works.rs", 2)],
+        [path("")],
+    );
+    let source = publish(
+        &mut input,
+        1,
+        0,
+        r#"
+        #[path = "works.rs"bad] mod bad_path;
+        #[cfg(feature = "yes"bad)] mod bad_cfg {}
+        #[cfg(no_evidence)] mod inactive { #![cfg(false)] mod unreachable; }
+    "#,
+    );
+    publish(&mut input, 2, 0, "");
+    let capture = ModuleSources::capture(&inventory, &input, []).unwrap();
+    let cfg = [CfgSetting {
+        name: "feature",
+        value: Some("yes"),
+        enabled: true,
+    }];
+    let tree = ModuleTree::build(
+        &capture,
+        BuildContext {
+            cfg_complete: false,
+            cfg: &cfg,
+            ..context(&root)
+        },
+        budget(),
+    )
+    .unwrap();
+    for (name, expected) in [
+        ("bad_path", r#"#[path = "works.rs"bad]"#),
+        ("bad_cfg", r#"#[cfg(feature = "yes"bad)]"#),
+    ] {
+        let node = module(&tree, name);
+        let ModuleResolution::InvalidAttribute { span } = node.resolution() else {
+            panic!("带无效后缀的控制属性必须保留原文位置");
+        };
+        assert_eq!(source.slice(span), Some(expected));
+        assert!(node.candidates().next().is_none());
+    }
+    let inactive = module(&tree, "inactive");
+    assert_eq!(inactive.activity(), ModuleActivity::Inactive);
+    assert_eq!(inactive.resolution(), ModuleResolution::Resolved);
+    assert!(inactive.definition().is_some());
+    assert!(inactive.children().next().is_none());
+}
+
+// @trace 13
+/// 属性恢复、原始标识符（raw identifier）和续行的判据来自固定 Rust 编译器（rustc）。
+#[test]
+fn test_control_attributes_follow_rust_grammar_and_line_endings() {
+    let root = path("src/lib.rs");
+    let (inventory, mut input) = session(
+        [file(root.relative(), 1), file("src/works.rs", 2)],
+        [path("")],
+    );
+    let source = publish(
+        &mut input,
+        1,
+        0,
+        concat!(
+            "#[path = \"works.rs\"\nmod missing_bracket;\n",
+            "#[cfg(all(yes yes))] mod missing_comma {}\n",
+            "#[r#cfg(r#all(yes))] mod raw_name {}\n",
+            "#[r#cfg_attr(yes, r#cfg_attr(yes, path = \"works.rs\"))] mod raw_attr;\n",
+            "#[cfg(feature = r\"line\r\nvalue\")] mod raw_crlf {}\n",
+            "#[cfg(feature = \"line\r\nvalue\")] mod ordinary_crlf {}\n",
+            "#[cfg(feature = \"line\\r\\nvalue\")] mod escaped {}\n",
+            "#[path = \"wor\\\r\n   ks.rs\"] mod continua;\n",
+            "#[path = \"works.rs\\\n   \"] mod terminal_continuation;\n",
+            "#[path = \"wor\\\n\n    ks.rs\"] mod multiple_continuations;\n",
+        ),
+    );
+    publish(&mut input, 2, 0, "");
+    let capture = ModuleSources::capture(&inventory, &input, []).unwrap();
+    let cfg = [
+        CfgSetting {
+            name: "yes",
+            value: None,
+            enabled: true,
+        },
+        CfgSetting {
+            name: "feature",
+            value: Some("line\nvalue"),
+            enabled: true,
+        },
+    ];
+    let tree = ModuleTree::build(
+        &capture,
+        BuildContext {
+            cfg: &cfg,
+            ..context(&root)
+        },
+        budget(),
+    )
+    .unwrap();
+    for name in ["missing_bracket", "missing_comma"] {
+        let ModuleResolution::InvalidAttribute { span } = module(&tree, name).resolution() else {
+            panic!("{name} 必须给出无效属性的位置");
+        };
+        assert!(source.slice(span).unwrap().starts_with("#["));
+    }
+    for name in ["raw_name", "raw_crlf", "ordinary_crlf"] {
+        assert_eq!(
+            module(&tree, name).activity(),
+            ModuleActivity::Active,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        module(&tree, "escaped").activity(),
+        ModuleActivity::Inactive
+    );
+    for name in [
+        "raw_attr",
+        "continua",
+        "terminal_continuation",
+        "multiple_continuations",
+    ] {
+        let node = module(&tree, name);
+        assert_eq!(node.resolution(), ModuleResolution::Resolved, "{name}");
+        assert_eq!(node.definition().unwrap().path, &path("src/works.rs"));
+    }
 }
