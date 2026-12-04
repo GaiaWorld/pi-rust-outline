@@ -2156,6 +2156,7 @@ impl<'a> OutlineDiff<'a> {
         let mut old = OutlineSide::new(&before);
         let mut new = OutlineSide::new(&after);
         check_selection(&old, &new, &before.view, &after.view, options)?;
+        // 同一无诊断的大纲对象与选区已证明相同。未请求映射时无需扣减扫描预算。
         if mapping.is_empty() {
             if let Some(file) = identical_outline(&before.view, &after.view) {
                 let file = PhysicalSelection {
@@ -2207,6 +2208,8 @@ impl<'a> OutlineDiff<'a> {
             changes: Vec::new(),
             status: DiffStatus::Complete,
         };
+        // 元素预算（element budget）停止后，只保留两端已完整读取的明确选区根字段。
+        // 未知的后代和同级声明不用于确认配对或缺项。
         if !old_complete || !new_complete {
             result.status = DiffStatus::Limited(DiffLimit::Elements);
             if selected_roots

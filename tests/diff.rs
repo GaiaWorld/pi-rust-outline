@@ -36,7 +36,7 @@ fn source(revision: u64, text: &str) -> Arc<SourceText> {
     )
 }
 
-// 明确比较端点与选定视图。
+// 创建包含快照编号和选定视图的比较端点（diff input）。
 fn side<T>(snapshot: u64, view: T) -> DiffInput<T> {
     DiffInput { snapshot, view }
 }
@@ -611,7 +611,7 @@ fn test_outline_options_choose_documentation_initializers_and_order() {
 }
 
 // @trace 7
-/// `OutlineDiff::compare` 在接收新版时将已发布的旧定义保留为可定位的待定（uncertainty）结果。
+/// `OutlineDiff::compare` 在接收新版时将已发布的旧定义保留为可定位的待定变化（uncertain change）。
 #[test]
 fn test_pending_newer_publication_does_not_confirm_an_unchanged_module() {
     use pi_rust_outline::diff::UncertainReason;
