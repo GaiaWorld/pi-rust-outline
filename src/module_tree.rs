@@ -2,8 +2,6 @@
 //!
 //! `ModuleSources` 可供多个目标共享。每次构建只读一份明确的构建上下文（build context），
 //! 并在调用线程同步执行。构建和查询使用清单中的虚拟路径（virtual path）。
-//!
-//! 本模块为接口预览。操作仍由未实现占位（stub）承载，调用操作或迭代其结果会触发恐慌（panic）。
 
 use std::collections::BTreeMap;
 use std::fmt;

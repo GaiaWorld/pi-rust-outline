@@ -328,11 +328,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 逻辑模块树（logical module tree）
 
-`syntax` 功能开关（feature）下的 `module_tree` 目前提供接口预览。下面的例子可编译，构建和查询仍处于未实现状态。
-
 用 `ModuleSources::capture` 在同一份清单和会话上捕获模块源码（module sources）。每次 `ModuleTree::build` 消费一个构建上下文（build context），以指定根、Rust 版本（edition）及条件配置构建一棵树。相同的捕获可供多个编译实例（crate instance）使用，并可同时查看目录大纲（directory outline）。模块实例（module instance）可读取其原声明、路径候选（path candidate）及已有定义。
 
-```rust,no_run
+```rust
 # #[cfg(feature = "syntax")]
 use std::{num::NonZeroU32, sync::Arc};
 
@@ -376,11 +374,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         nodes: NonZeroU32::new(32).expect("节点预算至少为一"),
         candidates: 16,
     })?;
-    for module in tree.root().descendants() {
-        if let Some(definition) = module.definition() {
-            assert_eq!(definition.outline.key().version, definition.span.version());
-        }
-    }
+    let module = tree.root().children().next().expect("内联模块");
+    let definition = module.definition().expect("内联模块的主体");
+    assert_eq!(module.name(), Some("local"));
+    assert_eq!(definition.outline.key().version, definition.span.version());
     Ok(())
 }
 # #[cfg(not(feature = "syntax"))]
