@@ -532,3 +532,32 @@ fn changed(before: &ParsedFile, after: &ParsedFile) -> usize {
 # let _ = changed;
 # }
 ```
+
+## 输出字符图（text diagram）
+
+打开 `syntax` 后，用实际语法元素、文件大纲、目录条目或逻辑模块作为起点。每次可以组合多个选区并选择 ASCII 或 UTF-8 以及详细程度。默认仅显示主要结构。选择完整模式可读取词元、签名和诊断。每行以 LF 结束。用 `limit()` 区分完整结果和已经达到限制的结果。
+
+此示例处于骨架验证阶段，仅编译。
+
+```rust,no_run
+# #[cfg(feature = "syntax")]
+# {
+use pi_rust_outline::diagram::{DiagramOptions, DiagramRoot, DiagramStyle, TextDiagram};
+use pi_rust_outline::source::{FileVersion, SourceText};
+use pi_rust_outline::syntax::{ParsedFile, RustEdition};
+use std::sync::Arc;
+
+let bytes = b"mod cache { pub fn clear() {} }".to_vec();
+let source = SourceText::from_bytes(FileVersion { file_id: 1, revision: 0 }, bytes, 1024)?;
+let parsed = ParsedFile::parse(Arc::new(source), RustEdition::Rust2021);
+let diagram = TextDiagram::syntax(
+    [DiagramRoot::Subtree(parsed.root())],
+    DiagramOptions { style: DiagramStyle::Ascii, ..DiagramOptions::default() },
+);
+assert!(diagram.text().contains("MODULE"));
+assert_eq!(diagram.limit(), None);
+# Ok::<(), Box<dyn std::error::Error>>(())
+# }
+# #[cfg(not(feature = "syntax"))]
+# { Ok::<(), Box<dyn std::error::Error>>(()) }
+```

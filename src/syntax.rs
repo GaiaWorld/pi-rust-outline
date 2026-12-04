@@ -226,6 +226,11 @@ impl<'a> SyntaxElement<'a> {
         children_inner(self.parsed, &self.element)
     }
 
+    // 字符图（text diagram）逐层保存子项迭代器。游标借用解析结果并自行持有位置。
+    pub(crate) fn diagram_children(&self) -> impl Iterator<Item = SyntaxElement<'a>> + use<'a> {
+        children_inner(self.parsed, &self.element)
+    }
+
     // 该元素直接借用产生它的解析结果。
     pub(crate) fn parsed(&self) -> &'a ParsedFile {
         self.parsed
