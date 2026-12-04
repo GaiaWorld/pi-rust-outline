@@ -487,3 +487,24 @@ fn count_confirmed<'a>(
 # let _ = count_confirmed;
 # }
 ```
+
+## 读取快照（snapshot）和分页（pagination）
+
+使用 `views::ViewSnapshot::capture` 保留当前目录和文件状态。可为所需文件请求具体语法树（CST）、单文件大纲（file outline）或二者。把前一次快照作为可选参数传入时，同一原文和同一 Rust 版本（edition）的视图可以共享。未保留的目标文件可传字节上限按需读取。用 `details` 从大纲条目取得同源语法节点。
+
+`views::syntax_walk` 从所选语法元素开始按先序（preorder）读取，可直接遍历，或交给 `Pages` 限制每页条数。大纲的迭代器（iterator）也可交给 `Pages`。调用方可在同步停止回调（callback）返回 `true` 后保留已返回的内容。满页可能恰好到末尾，再读取一页即可确认完成。
+
+```rust
+# #[cfg(feature = "syntax")]
+# {
+use std::num::NonZeroUsize;
+use pi_rust_outline::syntax::ParsedFile;
+use pi_rust_outline::views::{syntax_walk, Pages};
+
+fn read_first_page(file: &ParsedFile) -> usize {
+    let mut pages = Pages::new(syntax_walk(file.root()));
+    pages.next_page(NonZeroUsize::new(16).unwrap(), None).items.len()
+}
+# let _ = read_first_page;
+# }
+```

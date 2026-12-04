@@ -231,6 +231,11 @@ impl<'a> SyntaxElement<'a> {
         self.parsed
     }
 
+    // 从实际语法元素走原树，给出相对深度。游走借用该结果的语法，不取得写权限。
+    pub(crate) fn walk_elements(self) -> impl Iterator<Item = (usize, Self)> + 'a {
+        walk_elements_inner(self)
+    }
+
     pub(crate) fn location(&self) -> Option<SyntaxLocation> {
         element_location_inner(self.parsed.source(), &self.element)
     }
