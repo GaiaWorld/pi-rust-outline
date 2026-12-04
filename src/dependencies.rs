@@ -309,6 +309,9 @@ impl FileReferences {
     ///
     /// `span` 必须是同版本的有效 UTF-8 字节范围。位置仍相对于原文件。
     /// `Other` 不带可选择的解析入口，返回 `None`。
+    /// 语法恢复（error recovery）可以返回空索引，也可保留恢复位置中的引用。
+    /// 恢复标记覆盖其所属的错误节点，带标记的引用不可作为确认绑定。
+    /// 资源和上游断言边界沿用 [`ParsedFile::parse`]。
     pub fn from_fragment(
         source: Arc<SourceText>,
         span: SourceSpan,
