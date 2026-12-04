@@ -77,9 +77,26 @@ fn syntax_location_inner(source: &SourceText, node: &SyntaxNode) -> Option<Synta
 
 fn walk_elements_inner<'a>(
     root: SyntaxElement<'a>,
-) -> std::iter::Once<(usize, SyntaxElement<'a>)> {
-    let _ = root;
-    todo!("沿现有语法树按先序取得节点和词元")
+) -> impl Iterator<Item = (usize, SyntaxElement<'a>)> + 'a {
+    let parsed = root.parsed;
+    let mut walk = root.element.as_node().map(SyntaxNode::preorder_with_tokens);
+    let mut token = if walk.is_none() { Some(root) } else { None };
+    let mut depth = 0;
+    std::iter::from_fn(move || {
+        let Some(walk) = walk.as_mut() else {
+            return token.take().map(|element| (0, element));
+        };
+        loop {
+            match walk.next()? {
+                ra_ap_syntax::WalkEvent::Enter(element) => {
+                    let level = depth;
+                    depth += 1;
+                    return Some((level, SyntaxElement { parsed, element }));
+                }
+                ra_ap_syntax::WalkEvent::Leave(_) => depth -= 1,
+            }
+        }
+    })
 }
 
 fn element_location_inner(source: &SourceText, element: &ParserElement) -> Option<SyntaxLocation> {
