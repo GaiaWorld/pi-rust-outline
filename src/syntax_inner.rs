@@ -77,7 +77,7 @@ fn syntax_location_inner(source: &SourceText, node: &SyntaxNode) -> Option<Synta
 
 fn walk_elements_inner<'a>(
     root: SyntaxElement<'a>,
-) -> std::iter::Empty<(usize, SyntaxElement<'a>)> {
+) -> std::iter::Once<(usize, SyntaxElement<'a>)> {
     let _ = root;
     todo!("沿现有语法树按先序取得节点和词元")
 }

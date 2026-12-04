@@ -257,6 +257,9 @@ impl SyntaxDetail {
 
 // @trace 11
 /// 从给定语法元素按先序（preorder）迭代节点及词元。返回相对于选区根的深度。
+///
+/// 根的深度为零。词元作为根时只有它自己。迭代器（iterator）和语法元素在
+/// 同一线程使用，并借用取得原元素的解析结果。
 pub fn syntax_walk(
     root: SyntaxElement<'_>,
 ) -> impl Iterator<Item = (usize, SyntaxElement<'_>)> + '_ {
