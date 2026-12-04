@@ -33,6 +33,12 @@ impl<'inventory> ModuleSources<'inventory> {
 }
 
 impl<'a> ModuleTree<'a> {
+    fn published_source_inner(&self, file_id: u64) -> Option<(&VirtualPath, &SourceText)> {
+        let path = self.sources.inventory.path_of(file_id)?;
+        let node = self.sources.directory().node(path)?;
+        Some((path, node.content()?.published?.as_ref()))
+    }
+
     fn build_inner(
         sources: &'a ModuleSources<'a>,
         context: BuildContext<'a>,
@@ -190,6 +196,10 @@ impl<'a> ModuleNode<'a> {
             latest: file.content.latest,
             published: file.content.published,
         })
+    }
+
+    fn index_in_inner(&self, tree: &ModuleTree<'_>) -> Option<usize> {
+        std::ptr::eq(self.tree, tree).then_some(self.index)
     }
 
     fn definition_inner(&self) -> Option<ModuleDefinition<'a>> {

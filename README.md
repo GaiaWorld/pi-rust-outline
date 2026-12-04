@@ -420,3 +420,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 原文位置以 UTF-8 字节计。对不同原文对象或 Rust 版本（edition）的视图使用归属位置会得到定位错误。提取结果独立持有一份只读注释索引（comment index），查询过程中无需再次执行回调。
+
+## 查源码引用（source reference）和外部库依赖（external crate dependency）
+
+从 `FileReferences` 按源码顺序取得本文件引用，也可用同源语法元素或大纲条目收窄查询。导入别名（alias）、组导入、类型、表达式、属性及宏调用都使用原始字节位置。路径是否指向外部库由调用方提供的名称绑定（name binding）决定。
+
+```rust
+# #[cfg(feature = "syntax")]
+# {
+use std::sync::Arc;
+use pi_rust_outline::dependencies::{FileReferences, ReferenceKind};
+use pi_rust_outline::source::{FileVersion, SourceText};
+use pi_rust_outline::syntax::{ParsedFile, RustEdition};
+
+let text = b"pub use external_pkg::Item as LocalName;";
+let source = Arc::new(SourceText::from_bytes(
+    FileVersion { file_id: 7, revision: 1 },
+    text.to_vec(),
+    1024,
+)?);
+let parsed = ParsedFile::parse(source, RustEdition::Rust2021);
+let references = FileReferences::from_syntax(&parsed);
+let entry = references.references().next().unwrap();
+assert_eq!(entry.kind(), ReferenceKind::Use { reexport: true, glob: false });
+assert_eq!(references.source().slice(entry.head().unwrap()), Some("external_pkg"));
+assert_eq!(references.source().slice(entry.alias().unwrap()), Some("LocalName"));
+assert_eq!(entry.syntax(&parsed).unwrap().kind_name(), "USE_TREE");
+# }
+# Ok::<(), pi_rust_outline::source::SourceInputError>(())
+```
+
+针对 `ModuleTree` 调用 `CrateDependencies::capture` 可补充 Cargo 声明、宿主确认的绑定、检查范围和生成源码（generated source）。`references` 读取模块自己的源码引用，`external_crates` 及 `references_to` 查询实际确认的外部库。某个宏或属性尚未提供生成资料时，`expansion` 会返回 `Ok(None)`。若需索引生成的表达式，可用 `FileReferences::from_fragment` 保留其在原生成文件中的位置。

@@ -373,6 +373,14 @@ impl<'a> ModuleTree<'a> {
         self.candidates_for_path_inner(path)
     }
 
+    // 同一目录捕获中已发布的 Rust 源码。可查未挂接到逻辑树的生成文件。
+    pub(crate) fn published_source(
+        &self,
+        file_id: u64,
+    ) -> Option<(&VirtualPath, &crate::source::SourceText)> {
+        self.published_source_inner(file_id)
+    }
+
     /// 返回第一次需要超过预算（budget）时的停止原因（stop reason）。
     pub fn limit_reached(&self) -> Option<ModuleLimit> {
         self.limit_reached_inner()
@@ -433,6 +441,11 @@ impl<'a> ModuleNode<'a> {
     /// 尚无已选 Rust 文件时为 `None`。内联模块使用其所在文件的状态。
     pub fn content(&self) -> Option<FileContent<'a>> {
         self.content_inner()
+    }
+
+    // 只在同一个实际树对象中提供实例位置。跨构建的同名模块有独立身份。
+    pub(crate) fn index_in(&self, tree: &ModuleTree<'_>) -> Option<usize> {
+        self.index_in_inner(tree)
     }
 
     /// 读取已取得的同源模块定义（module definition）。

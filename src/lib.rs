@@ -4,6 +4,8 @@
 #[cfg(feature = "syntax")]
 pub mod comments;
 #[cfg(feature = "syntax")]
+pub mod dependencies;
+#[cfg(feature = "syntax")]
 pub mod directory;
 pub mod inventory;
 #[cfg(feature = "syntax")]
