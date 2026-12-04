@@ -21,8 +21,8 @@ use pi_rust_outline::module_tree::{
 };
 use pi_rust_outline::outline::{FileOutline, OutlineName};
 use pi_rust_outline::serialization::{
-    Archive, ArchiveError, ArchiveInput, ArchiveKind, ArchiveLimit, ArchiveLimits, ArchiveRecord,
-    ArchiveSpan, ArchiveValue, Codec, CodecError, JsonCodec, RecordKind, Serializer,
+    Archive, ArchiveError, ArchiveField, ArchiveInput, ArchiveKind, ArchiveLimit, ArchiveLimits,
+    ArchiveRecord, ArchiveSpan, ArchiveValue, Codec, CodecError, JsonCodec, RecordKind, Serializer,
 };
 use pi_rust_outline::source::{FileVersion, SourceText};
 use pi_rust_outline::submission::SourceSession;
@@ -528,6 +528,23 @@ fn test_directory_and_logical_archives_keep_path_resolution_and_dependencies() {
     assert!(
         matches!(codec.encode(&misplaced), Err(CodecError::Archive(ArchiveError::Record(id))) if id == run as u32)
     );
+    let mut misplaced = directory.clone();
+    let range = directory.records[run].span.unwrap();
+    misplaced.records[notes].fields.push(ArchiveField {
+        name: "attributes".into(),
+        value: ArchiveValue::Spans(vec![range]),
+    });
+    assert!(
+        matches!(codec.encode(&misplaced), Err(CodecError::Archive(ArchiveError::Record(id))) if id == notes as u32)
+    );
+    let mut invalid_hint = directory.clone();
+    invalid_hint.records[notes].fields.push(ArchiveField {
+        name: "rust_hint".into(),
+        value: ArchiveValue::Flag(true),
+    });
+    assert!(
+        matches!(codec.encode(&invalid_hint), Err(CodecError::Archive(ArchiveError::Record(id))) if id == notes as u32)
+    );
     let logical = codec
         .capture(ArchiveInput::Modules {
             tree: &tree,
@@ -558,6 +575,21 @@ fn test_directory_and_logical_archives_keep_path_resolution_and_dependencies() {
         field(&logical.records[0], "file_record")
     );
     round_trip(&codec, &logical);
+    let mut wrong_file = logical.clone();
+    let index = wrong_file
+        .records
+        .iter()
+        .position(|row| row.kind == RecordKind::Module && row.name.as_deref() == Some("codec"))
+        .unwrap();
+    let latest = wrong_file.records[index]
+        .fields
+        .iter_mut()
+        .find(|field| field.name == "latest_file")
+        .unwrap();
+    latest.value = ArchiveValue::Id("999".into());
+    assert!(
+        matches!(codec.encode(&wrong_file), Err(CodecError::Archive(ArchiveError::Record(id))) if id == index as u32)
+    );
     assert_eq!(
         codec
             .capture(ArchiveInput::Modules {

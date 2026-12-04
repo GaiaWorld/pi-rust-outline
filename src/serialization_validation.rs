@@ -666,7 +666,7 @@ fn validate_payload(
     if !valid_content_fields(row) {
         return Err(error);
     }
-    if row.kind == File && !valid_file_identity(archive, row) {
+    if matches!(row.kind, File | Module) && !valid_file_identity(archive, row) {
         return Err(error);
     }
     if text("activity").is_some_and(|state| !matches!(state, "Active" | "Inactive" | "Pending")) {
@@ -703,11 +703,14 @@ fn validate_payload(
         OutlineNode => valid_outline_fields(row),
         Directory => (row.type_name == "directory") == has("path"),
         File if matches!(row.type_name.as_str(), "rust_file" | "other_file") => {
-            let expected = ArchiveValue::Flag(row.type_name == "rust_file");
+            let rust = row.type_name == "rust_file";
+            let expected = ArchiveValue::Flag(rust);
             has("file_id")
                 && has("path")
                 && field_value(row, "rust") == Some(&expected)
+                && field_value(row, "rust_hint").is_none_or(|hint| hint == &expected)
                 && (row.type_name == "rust_file" || (!has("file") && !has("content")))
+                && (has("file") || !has("attributes"))
         }
         File => {
             !has("file_id")
@@ -912,7 +915,7 @@ fn valid_file_identity(archive: &Archive, row: &ArchiveRecord) -> bool {
         _ => None,
     };
     let Some(original) = file_field(row).and_then(|id| archive.files.get(id as usize)) else {
-        return row.span.is_none()
+        return (row.kind != RecordKind::File || row.span.is_none())
             && text_field(row, "content") != Some("Published")
             && id
                 .zip(latest_file)
