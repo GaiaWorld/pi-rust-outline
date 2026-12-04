@@ -36,6 +36,7 @@ impl CstEntry<'_> {
     }
 }
 
+// 验证见 tests/diff.rs 中的 test_syntax_diff_trivia_structure_and_boundaries。
 impl<'a> SyntaxDiff<'a> {
     fn compare_inner(
         before: DiffInput<SyntaxElement<'a>>,
@@ -250,6 +251,7 @@ fn empty_subject(kind: String, span: Option<SourceSpan>) -> ChangeSubject<'stati
     }
 }
 
+// 验证见 tests/diff.rs 中的 test_utf8_text_patch_uses_original_half_open_range。
 impl<'a> TextPatch<'a> {
     fn between_inner(before: &'a SourceText, after: &'a SourceText) -> Self {
         let old = before.text();
@@ -350,9 +352,8 @@ impl DiffError<'_> {
 use crate::dependencies::{ExpansionEvidence, ReferenceKind};
 use crate::module_tree::ModuleLimit;
 use crate::outline::{ModuleForm, OutlineName, OutlineNodeKind, UseTreeForm};
-use ra_ap_rustc_lexer::{tokenize, FrontmatterAllowed, TokenKind};
+use ra_ap_rustc_lexer::{strip_shebang, tokenize, DocStyle, FrontmatterAllowed, TokenKind};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use unicode_normalization::{is_nfc, UnicodeNormalization};
 
 type Tokens<'a> = Vec<&'a str>;
 
@@ -369,7 +370,7 @@ struct OutlineFields<'a> {
 struct OutlineRow<'a> {
     subject: ChangeSubject<'a>,
     fields: OutlineFields<'a>,
-    name_key: Option<std::borrow::Cow<'a, str>>,
+    name_key: Option<&'a str>,
     role: &'static str,
     form: &'static str,
     parent: usize,
@@ -377,7 +378,10 @@ struct OutlineRow<'a> {
     // 大纲条目的下标只能由原视图对象解释。模块归属另由实际树核验。
     original: Option<(*const FileOutline, usize)>,
     module: Option<usize>,
+    source: Option<&'a SourceText>,
+    // 子项的缺失结论依赖此容器的覆盖范围（coverage）。条目自身仍可具有已确认字段。
     coverage: Option<UncertainReason>,
+    // 此条目自身的解析、最新内容或生成来源有待确认（uncertainty）。
     issue: Option<UncertainReason>,
     ordered: bool,
 }
@@ -394,6 +398,7 @@ impl<'a> OutlineRow<'a> {
             children: Vec::new(),
             original: None,
             module: None,
+            source: None,
             coverage: None,
             issue: None,
             ordered: false,
@@ -426,7 +431,7 @@ impl<'a> OutlineRow<'a> {
 struct OutlineSide<'a> {
     side: DiffSide<'a>,
     rows: Vec<OutlineRow<'a>>,
-    files: BTreeSet<(*const SourceText, Option<&'a VirtualPath>)>,
+    files: BTreeMap<(*const SourceText, Option<&'a VirtualPath>), usize>,
 }
 
 impl<'a> OutlineSide<'a> {
@@ -453,7 +458,7 @@ impl<'a> OutlineSide<'a> {
                 module,
             },
             rows: vec![OutlineRow::new("", span, 0)],
-            files: BTreeSet::new(),
+            files: BTreeMap::new(),
         }
     }
 
@@ -473,8 +478,21 @@ impl<'a> OutlineSide<'a> {
     }
 
     fn file(&mut self, file: DiffFile<'a>) {
-        if self.files.insert((file.source, file.path)) {
-            self.side.files.push(file);
+        match self.files.entry((file.source, file.path)) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(self.side.files.len());
+                self.side.files.push(file);
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                let previous = &mut self.side.files[*entry.get()];
+                // 宿主生成证据带已交付字节，实际单文件大纲还可补齐诊断和提交状态。
+                if !file.diagnostics.is_empty() {
+                    previous.diagnostics = file.diagnostics;
+                }
+                if file.content.is_some() {
+                    previous.content = file.content;
+                }
+            }
         }
     }
 }
@@ -595,13 +613,8 @@ fn normalized<'a>(text: Option<&'a str>, work: &mut WorkBudget) -> Result<Tokens
     Ok(tokens)
 }
 
-fn normalized_name(name: &str) -> std::borrow::Cow<'_, str> {
-    let name = name.strip_prefix("r#").unwrap_or(name);
-    if is_nfc(name) {
-        name.into()
-    } else {
-        name.nfc().collect::<String>().into()
-    }
+fn normalized_name(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
 }
 
 fn role(kind: &OutlineNodeKind<'_>) -> (&'static str, &'static str) {
@@ -644,6 +657,75 @@ fn role(kind: &OutlineNodeKind<'_>) -> (&'static str, &'static str) {
     }
 }
 
+fn collect_inner_docs<'a>(
+    row: &mut OutlineRow<'a>,
+    source: &'a SourceText,
+    scope: SourceSpan,
+    attributes: impl Iterator<Item = SourceSpan>,
+    work: &mut WorkBudget,
+) -> Result<(), ()> {
+    let Some(raw) = source.slice(scope) else {
+        return Ok(());
+    };
+    let start = if scope.start_byte() == 0 {
+        let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        (raw.len() - text.len() + strip_shebang(text).unwrap_or(0)) as u32
+    } else {
+        u32::from(raw.starts_with('{'))
+    };
+    let mut attributes = attributes.peekable();
+    // 内层文档注释（inner doc comment）在所属文件或模块开头。跳过已识别的显式属性，
+    // 保留原注释范围。进入第一个普通声明后停止，避免读取其它声明的文档。
+    for item in lex(&raw[start as usize..], work) {
+        let (kind, word, from, to) = item?;
+        let from = scope.start_byte() + start + from;
+        let to = scope.start_byte() + start + to;
+        while attributes
+            .peek()
+            .is_some_and(|span| span.end_byte() <= from)
+        {
+            attributes.next();
+        }
+        if attributes
+            .peek()
+            .is_some_and(|span| span.start_byte() <= from && to <= span.end_byte())
+        {
+            continue;
+        }
+        match kind {
+            TokenKind::Whitespace
+            | TokenKind::LineComment { doc_style: None }
+            | TokenKind::BlockComment {
+                doc_style: None, ..
+            } => {}
+            TokenKind::LineComment {
+                doc_style: Some(DocStyle::Inner),
+            }
+            | TokenKind::BlockComment {
+                doc_style: Some(DocStyle::Inner),
+                ..
+            } => {
+                if let Some(span) = source.span(from, to) {
+                    row.subject.docs.push(span);
+                    row.fields.docs.push(word);
+                }
+            }
+            _ => break,
+        }
+    }
+    Ok(())
+}
+
+fn overlaps(scope: SourceSpan, span: SourceSpan) -> bool {
+    if scope.version() != span.version() {
+        return false;
+    }
+    if span.start_byte() == span.end_byte() {
+        return scope.start_byte() <= span.start_byte() && span.start_byte() < scope.end_byte();
+    }
+    scope.start_byte() < span.end_byte() && span.start_byte() < scope.end_byte()
+}
+
 fn physical_row<'a>(
     node: &OutlineNode<'a>,
     parent: usize,
@@ -672,7 +754,6 @@ fn physical_row<'a>(
     }
     row.ordered = matches!(kind, OutlineNodeKind::Variant | OutlineNodeKind::Field);
     row.subject.visibility = node.visibility_span();
-    row.subject.attributes.extend(node.attributes());
     row.subject.signature = node.signature_span().and_then(|span| source.slice(span));
     row.fields.visibility = normalized(
         row.subject.visibility.and_then(|span| source.slice(span)),
@@ -689,10 +770,11 @@ fn physical_row<'a>(
         }),
         work,
     )?;
-    for &attribute in &row.subject.attributes {
+    for attribute in node.attributes() {
         row.fields
             .attributes
             .push(normalized(source.slice(attribute), work)?);
+        row.subject.attributes.push(attribute);
     }
     if options.docs {
         if let (Some(span), Some(signature)) = (node.span(), node.signature_span()) {
@@ -719,6 +801,11 @@ fn physical_row<'a>(
                     }
                 }
             }
+        }
+    }
+    if options.docs && matches!(kind, OutlineNodeKind::Module(ModuleForm::Inline)) {
+        if let Some(body) = node.body_span() {
+            collect_inner_docs(&mut row, source, body, node.attributes(), work)?;
         }
     }
     if options.initializers && matches!(kind, OutlineNodeKind::Const | OutlineNodeKind::Static) {
@@ -766,6 +853,16 @@ struct PhysicalSelection<'a> {
     bounds: Option<SourceSpan>,
 }
 
+fn physical_file<'a>(selection: PhysicalSelection<'a>) -> DiffFile<'a> {
+    DiffFile {
+        source: selection.file.source(),
+        edition: selection.file.key().edition,
+        diagnostics: selection.file.diagnostics(),
+        content: selection.content,
+        path: selection.path,
+    }
+}
+
 fn collect_physical<'a>(
     side: &mut OutlineSide<'a>,
     selection: PhysicalSelection<'a>,
@@ -775,13 +872,7 @@ fn collect_physical<'a>(
     work: &mut WorkBudget,
 ) -> Result<(), ()> {
     let file = selection.file;
-    side.file(DiffFile {
-        source: file.source(),
-        edition: file.key().edition,
-        diagnostics: file.diagnostics(),
-        content: selection.content,
-        path: selection.path,
-    });
+    side.file(physical_file(selection));
     let mut indices = BTreeMap::new();
     let mut omitted_parents = BTreeSet::new();
     let module = selection
@@ -804,7 +895,7 @@ fn collect_physical<'a>(
         let mut row = physical_row(&node, container, options, work)?;
         row.module = module;
         row.subject.path = selection.path;
-        row.subject.module_path = side.rows[parent].subject.module_path.clone();
+        row.subject.module_path = bounded_path(&side.rows[parent].subject.module_path, work)?;
         if let Some(index) = node.index_in(file) {
             indices.insert(index, side.rows.len());
             if selection.owner.is_some() && matches!(node.kind(), OutlineNodeKind::Module(_)) {
@@ -819,7 +910,20 @@ fn collect_physical<'a>(
         }
         let span = diagnostic.span();
         if let (Some(bounds), Some(span)) = (selection.bounds, span) {
-            if span.end_byte() < bounds.start_byte() || span.start_byte() > bounds.end_byte() {
+            let at_file_end = span.start_byte() == span.end_byte()
+                && span.end_byte() == file.source().text().len() as u32
+                && selection.owner.is_some()
+                && bounds.end_byte() == span.end_byte()
+                && selection
+                    .owner
+                    .and_then(|module| module.declaration())
+                    .is_none_or(|declaration| {
+                        !matches!(
+                            declaration.kind(),
+                            OutlineNodeKind::Module(ModuleForm::Inline)
+                        )
+                    });
+            if !overlaps(bounds, span) && !at_file_end {
                 continue;
             }
         }
@@ -904,75 +1008,128 @@ fn module_limit_at(tree: &ModuleTree<'_>, scope: Option<SourceSpan>) -> Option<U
     Some(UncertainReason::Module(ModuleResolution::LimitReached))
 }
 
+fn module_scope_recovery(
+    definition: crate::module_tree::ModuleDefinition<'_>,
+    lexical_scope: Option<SourceSpan>,
+    work: &mut WorkBudget,
+) -> Result<Option<UncertainReason>, ()> {
+    for diagnostic in definition.outline.diagnostics() {
+        if !work.take() {
+            return Err(());
+        }
+        let Some(span) = diagnostic.span() else {
+            return Ok(Some(UncertainReason::SyntaxRecovery));
+        };
+        let bounds = lexical_scope.unwrap_or(definition.span);
+        let at_full_file_end = lexical_scope.is_none()
+            && span.start_byte() == span.end_byte()
+            && span.end_byte() == bounds.end_byte()
+            && bounds.start_byte() == 0;
+        if !overlaps(bounds, span) && !at_full_file_end {
+            continue;
+        }
+        // 另一个声明的确切主体可包含语法错误，但仍有完备的父模块边界。
+        let mut container = definition.outline.containing_node(span);
+        loop {
+            let Some(node) = container else {
+                return Ok(Some(UncertainReason::SyntaxRecovery));
+            };
+            if !work.take() {
+                return Err(());
+            }
+            if node.body_span().is_some_and(|body| {
+                body.start_byte() < span.start_byte()
+                    && span.end_byte() < body.end_byte()
+                    && bounds.start_byte() < body.start_byte()
+                    && body.end_byte() <= bounds.end_byte()
+            }) {
+                break;
+            }
+            container = node.parent();
+        }
+    }
+    Ok(None)
+}
+
+enum ResolvedSelection<'a> {
+    Module(ModuleNode<'a>),
+    Missing {
+        scope: ModuleNode<'a>,
+        reason: Option<UncertainReason>,
+    },
+}
+
 fn selected_module<'a>(
     selection: ModuleSelection<'a>,
     work: &mut WorkBudget,
-) -> Result<
-    (
-        Option<ModuleNode<'a>>,
-        Option<UncertainReason>,
-        Option<SourceSpan>,
-    ),
-    (),
-> {
+) -> Result<ResolvedSelection<'a>, ()> {
     let mut module = selection.tree.root();
     for step in selection.path {
-        if let Some(reason) = module_issue(module) {
-            return Ok((
-                None,
-                Some(reason),
-                module.definition().map(|definition| definition.span),
-            ));
+        if let Some(reason) = module_issue(module).or_else(|| {
+            (module.activity() == ModuleActivity::Inactive)
+                .then_some(UncertainReason::Module(ModuleResolution::NotEvaluated))
+        }) {
+            return Ok(ResolvedSelection::Missing {
+                scope: module,
+                reason: Some(reason),
+            });
         }
-        let mut matched = None;
+        let mut eligible = None;
+        let mut inactive = None;
+        let mut multiple_inactive = false;
         for candidate in module.children() {
             if !work.take() {
                 return Err(());
             }
-            if candidate.name() == Some(step.name)
-                && candidate.lexical_scope() == step.lexical_scope
+            if candidate.name() != Some(step.name)
+                || candidate.lexical_scope() != step.lexical_scope
             {
-                if matched.is_some() {
-                    return Ok((
-                        None,
-                        Some(UncertainReason::Ambiguous),
-                        module.definition().map(|entry| entry.span),
-                    ));
-                }
-                matched = Some(candidate);
+                continue;
+            }
+            if candidate.activity() == ModuleActivity::Inactive {
+                multiple_inactive |= inactive.replace(candidate).is_some();
+            } else if eligible.replace(candidate).is_some() {
+                return Ok(ResolvedSelection::Missing {
+                    scope: module,
+                    reason: Some(UncertainReason::Ambiguous),
+                });
             }
         }
+        // 条件分支确定失活时不与活动分支争夺同一个逻辑名称。
+        if eligible.is_none() && multiple_inactive {
+            return Ok(ResolvedSelection::Missing {
+                scope: module,
+                reason: Some(UncertainReason::Ambiguous),
+            });
+        }
+        let matched = eligible.or(inactive);
         let Some(next) = matched else {
             let definition = module.definition();
             let scope = definition.as_ref().map(|entry| entry.span);
-            let recovery = definition.and_then(|entry| {
-                entry
-                    .outline
-                    .diagnostics()
-                    .iter()
-                    .any(|diag| {
-                        diag.span().is_none_or(|span| {
-                            span.start_byte() >= entry.span.start_byte()
-                                && span.start_byte() <= entry.span.end_byte()
-                        })
-                    })
-                    .then_some(UncertainReason::SyntaxRecovery)
+            let recovery = match definition {
+                Some(definition) => module_scope_recovery(definition, step.lexical_scope, work)?,
+                None => None,
+            };
+            return Ok(ResolvedSelection::Missing {
+                scope: module,
+                reason: module_limit_at(selection.tree, scope).or(recovery),
             });
-            return Ok((
-                None,
-                module_limit_at(selection.tree, scope).or(recovery),
-                scope,
-            ));
         };
         module = next;
     }
-    Ok((Some(module), None, None))
+    Ok(ResolvedSelection::Module(module))
 }
 
-fn module_path(mut module: ModuleNode<'_>) -> Vec<ModulePathStep<'_>> {
+fn module_path<'a>(
+    mut module: ModuleNode<'a>,
+    work: &mut WorkBudget,
+) -> Result<Vec<ModulePathStep<'a>>, ()> {
     let mut path = Vec::new();
     loop {
         let Some(parent) = module.parent() else { break };
+        if !work.take() {
+            return Err(());
+        }
         if let Some(name) = module.name() {
             path.push(ModulePathStep {
                 name,
@@ -982,7 +1139,18 @@ fn module_path(mut module: ModuleNode<'_>) -> Vec<ModulePathStep<'_>> {
         module = parent;
     }
     path.reverse();
-    path
+    Ok(path)
+}
+
+fn bounded_path<'a>(
+    path: &Option<Vec<ModulePathStep<'a>>>,
+    work: &mut WorkBudget,
+) -> Result<Option<Vec<ModulePathStep<'a>>>, ()> {
+    let steps = path.as_ref().map_or(0, Vec::len);
+    // 每个路径分量代表一个实际模块实例。预算也限制重复保存的路径分量。
+    let steps = u32::try_from(steps).map_err(|_| ())?;
+    work.remaining = work.remaining.checked_sub(steps).ok_or(())?;
+    Ok(path.clone())
 }
 
 fn module_row<'a>(
@@ -1021,8 +1189,21 @@ fn module_row<'a>(
     row.role = "logical_module";
     row.subject.kind = row.role.to_owned();
     row.subject.name = module.name();
-    row.name_key = row.subject.name.map(std::borrow::Cow::Borrowed);
-    row.subject.module_path = Some(module_path(module));
+    row.name_key = row.subject.name;
+    row.subject.module_path = Some(module_path(module, work)?);
+    if parent != 0 && module.lexical_scope().is_some() {
+        let mut parent = module.declaration().and_then(|node| node.parent());
+        while let Some(container) = parent {
+            if !work.take() {
+                return Err(());
+            }
+            row.fields.identity.push(role(&container.kind()).0);
+            if let OutlineName::Named { text, .. } = container.name() {
+                row.fields.identity.push(normalized_name(text));
+            }
+            parent = container.parent();
+        }
+    }
     row.subject.activity = Some(module.activity());
     row.subject.resolution = Some(module.resolution());
     row.subject.content = module.content().map(|content| content.latest);
@@ -1031,6 +1212,16 @@ fn module_row<'a>(
     if let Some(definition) = module.definition() {
         row.subject.path = Some(definition.path);
         row.subject.definition = Some(definition.span);
+        row.source = Some(definition.outline.source());
+        if options.docs && row.form != "inline" && row.issue.is_none() {
+            collect_inner_docs(
+                &mut row,
+                definition.outline.source(),
+                definition.span,
+                definition.outline.attributes(),
+                work,
+            )?;
+        }
         side.file(DiffFile {
             source: definition.outline.source(),
             edition: definition.outline.key().edition,
@@ -1071,7 +1262,7 @@ fn generated_row<'a>(
     row.subject.definition = Some(entry.generated_span);
     row.subject.path = Some(entry.generated_path);
     row.subject.generation_origin = Some(entry.origin);
-    row.subject.module_path = side.rows[parent].subject.module_path.clone();
+    row.subject.module_path = bounded_path(&side.rows[parent].subject.module_path, work)?;
     row.subject.signature = entry.generated_source.slice(entry.generated_span);
     row.fields.signature = normalized(row.subject.signature, work)?;
     row.form = match entry.fragment {
@@ -1083,9 +1274,7 @@ fn generated_row<'a>(
         source: entry.generated_source,
         edition,
         diagnostics: &[],
-        content: Some(FileContentStatus::Published {
-            version: entry.generated_span.version(),
-        }),
+        content: None,
         path: Some(entry.generated_path),
     });
     Ok(row)
@@ -1112,22 +1301,18 @@ fn collect_expansions<'a>(
             let expansion = dependencies.expansion(module, reference).ok().flatten();
             let mut row = if let Some(expansion) = expansion {
                 generated_row(side, expansion, parent, edition, work)?
-            } else if macro_call {
+            } else {
                 let mut row = OutlineRow::new("expansion", None, parent);
                 row.subject.expansion_call = Some(reference.span());
-                row.subject.module_path = side.rows[parent].subject.module_path.clone();
-                row.issue = Some(UncertainReason::Expansion);
+                row.subject.module_path =
+                    bounded_path(&side.rows[parent].subject.module_path, work)?;
+                row.issue = macro_call.then_some(UncertainReason::Expansion);
                 row
-            } else {
-                continue;
             };
             let source = reference.file().source();
-            row.fields.identity.extend(
-                reference
-                    .path_parts()
-                    .iter()
-                    .filter_map(|span| source.slice(*span)),
-            );
+            row.source = Some(source);
+            // 调用参数可以分别确认同名宏的原调用。生成内容即使互换也不改变调用身份。
+            row.fields.identity = normalized(source.slice(reference.span()), work)?;
             row.subject.name = reference
                 .path_parts()
                 .last()
@@ -1146,7 +1331,7 @@ fn collect_expansions<'a>(
             row.subject.definition = span;
             row.subject.path = Some(entry.path);
             row.subject.generation_origin = Some(entry.origin);
-            row.subject.module_path = side.rows[parent].subject.module_path.clone();
+            row.subject.module_path = bounded_path(&side.rows[parent].subject.module_path, work)?;
             row.fields.identity.push(entry.path.relative());
             row.subject.signature = Some(entry.source.text());
             row.fields.signature = normalized(row.subject.signature, work)?;
@@ -1154,11 +1339,52 @@ fn collect_expansions<'a>(
                 source: entry.source,
                 edition,
                 diagnostics: &[],
-                content: Some(FileContentStatus::Published {
-                    version: entry.source.version(),
-                }),
+                content: None,
                 path: Some(entry.path),
             });
+            side.push(row);
+        }
+    }
+    Ok(())
+}
+
+fn collect_unconfirmed_calls<'a>(
+    side: &mut OutlineSide<'a>,
+    file: &'a FileOutline,
+    parent: usize,
+    from: usize,
+    work: &mut WorkBudget,
+) -> Result<(), ()> {
+    let end = side.rows.len();
+    for index in from..end {
+        let original = &side.rows[index];
+        let macro_span = (original.role == "macro_call")
+            .then_some(original.subject.span)
+            .flatten();
+        let spans = original
+            .subject
+            .attributes
+            .iter()
+            .copied()
+            .chain(macro_span);
+        let mut pending = Vec::new();
+        for span in spans {
+            if !work.take() {
+                return Err(());
+            }
+            let mut row = OutlineRow::new("expansion", None, parent);
+            row.source = Some(file.source());
+            row.subject.expansion_call = Some(span);
+            row.subject.module_path = bounded_path(&side.rows[parent].subject.module_path, work)?;
+            row.fields.identity = normalized(file.source().slice(span), work)?;
+            // 普通属性只在另一端提供这一调用的展开时参与差异。
+            if macro_span == Some(span) {
+                row.subject.name = original.subject.name;
+                row.issue = Some(UncertainReason::Expansion);
+            }
+            pending.push(row);
+        }
+        for row in pending {
             side.push(row);
         }
     }
@@ -1169,12 +1395,27 @@ fn collect_module<'a>(
     side: &mut OutlineSide<'a>,
     selection: ModuleSelection<'a>,
     options: DiffOptions,
+    compare_expansions: bool,
     work: &mut WorkBudget,
 ) -> Result<(), ()> {
-    let (module, reason, scope) = selected_module(selection, work)?;
-    side.rows[0].coverage = reason;
-    side.rows[0].subject.span = scope;
-    let Some(root) = module else { return Ok(()) };
+    let root = match selected_module(selection, work)? {
+        ResolvedSelection::Module(module) => module,
+        ResolvedSelection::Missing { scope, reason } => {
+            side.rows[0].coverage = reason;
+            if let Some(definition) = scope.definition() {
+                let file = definition.outline;
+                side.rows[0].subject.span = Some(definition.span);
+                side.file(DiffFile {
+                    source: file.source(),
+                    edition: file.key().edition,
+                    diagnostics: file.diagnostics(),
+                    content: scope.content().map(|content| content.latest),
+                    path: Some(definition.path),
+                });
+            }
+            return Ok(());
+        }
+    };
     let mut pending = vec![(root, 0)];
     while let Some((module, parent)) = pending.pop() {
         let row = module_row(side, module, parent, options, work)?;
@@ -1187,6 +1428,7 @@ fn collect_module<'a>(
         }
         if let Some(definition) = module.definition() {
             let file = definition.outline;
+            let from = side.rows.len();
             let physical = PhysicalSelection {
                 file,
                 owner: Some(module),
@@ -1203,6 +1445,9 @@ fn collect_module<'a>(
                     collect_physical(side, physical, node.descendants(), index, options, work)?
                 }
                 None => collect_physical(side, physical, file.nodes(), index, options, work)?,
+            }
+            if compare_expansions && selection.dependencies.is_none() {
+                collect_unconfirmed_calls(side, file, index, from, work)?;
             }
             if selection.descendants {
                 let at = module_limit_at(selection.tree, Some(definition.span));
@@ -1239,10 +1484,13 @@ fn collect_outline<'a>(
     side: &mut OutlineSide<'a>,
     view: OutlineSelection<'a>,
     options: DiffOptions,
+    compare_expansions: bool,
     work: &mut WorkBudget,
 ) -> Result<(), ()> {
     match view {
-        OutlineSelection::Module(selection) => collect_module(side, selection, options, work),
+        OutlineSelection::Module(selection) => {
+            collect_module(side, selection, options, compare_expansions, work)
+        }
         OutlineSelection::File(file) => {
             let selection = PhysicalSelection {
                 file,
@@ -1252,6 +1500,18 @@ fn collect_outline<'a>(
                 content: None,
                 bounds: None,
             };
+            if options.docs {
+                if let Some(scope) = side.side.span {
+                    side.rows[0].subject.kind = "file".to_owned();
+                    collect_inner_docs(
+                        &mut side.rows[0],
+                        file.source(),
+                        scope,
+                        file.attributes(),
+                        work,
+                    )?;
+                }
+            }
             collect_physical(side, selection, file.nodes(), 0, options, work)
         }
         OutlineSelection::Subtree(node) => {
@@ -1396,7 +1656,11 @@ fn match_children(
                 let row = &rows[index];
                 let key = (
                     row.role,
-                    row.name_key.as_deref(),
+                    if row.role == "expansion" {
+                        None
+                    } else {
+                        row.name_key
+                    },
                     row.fields.identity.as_slice(),
                     row.subject
                         .module_path
@@ -1416,13 +1680,30 @@ fn match_children(
         }
 
         for ((role, name, _, _), (mut old_items, mut new_items)) in groups {
+            if role == "logical_module" && (old_items.len() > 1 || new_items.len() > 1) {
+                // 已确定的活动分支表示这一逻辑路径。失活的候选仍有各自的原声明。
+                if let (Some(old), Some(new)) = (
+                    active_module(before, &old_items),
+                    active_module(after, &new_items),
+                ) {
+                    pairs.insert(old, new);
+                    // 两端已确认唯一活动实例，失活分支由其原始声明的比较保留。
+                    old_items.clear();
+                    new_items.clear();
+                }
+            }
+            // 只有同一已配对容器中的无名字段以原始顺序建立位置配对。
             if (old_items.len() == 1 && new_items.len() == 1) || (role == "field" && name.is_none())
             {
                 for (&a, &b) in old_items.iter().zip(&new_items) {
                     pairs.insert(a, b);
                 }
             } else if !old_items.is_empty() && !new_items.is_empty() {
-                unique_signatures(pairs, before, after, &old_items, &new_items);
+                if role == "expansion" {
+                    same_source_calls(pairs, before, after, &old_items, &new_items);
+                } else {
+                    unique_signatures(pairs, before, after, &old_items, &new_items);
+                }
             }
             old_items.retain(|&idx| pairs.before[idx].is_none());
             new_items.retain(|&idx| pairs.after[idx].is_none());
@@ -1439,6 +1720,48 @@ fn match_children(
         }
     }
     unmatched
+}
+
+fn active_module(rows: &[OutlineRow<'_>], indices: &[usize]) -> Option<usize> {
+    let mut eligible = indices
+        .iter()
+        .copied()
+        .filter(|&index| rows[index].subject.activity != Some(ModuleActivity::Inactive));
+    let first = eligible.next()?;
+    (eligible.next().is_none() && rows[first].subject.activity == Some(ModuleActivity::Active))
+        .then_some(first)
+}
+
+fn same_source_calls(
+    pairs: &mut OutlinePairs,
+    before: &[OutlineRow<'_>],
+    after: &[OutlineRow<'_>],
+    old_items: &[usize],
+    new_items: &[usize],
+) {
+    type Call = (*const SourceText, u32, u32);
+    let mut calls: BTreeMap<Call, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
+    // 宏展开（macro expansion）的生成内容可变。只有同版同对象原调用可以用位置直接配对。
+    for (rows, indices, is_after) in [(before, old_items, false), (after, new_items, true)] {
+        for &idx in indices {
+            if let (Some(source), Some(span)) = (rows[idx].source, rows[idx].subject.expansion_call)
+            {
+                let (old, new) = calls
+                    .entry((source, span.start_byte(), span.end_byte()))
+                    .or_default();
+                if is_after {
+                    new.push(idx)
+                } else {
+                    old.push(idx)
+                }
+            }
+        }
+    }
+    for (_, (old, new)) in calls {
+        if let ([old], [new]) = (old.as_slice(), new.as_slice()) {
+            pairs.insert(*old, *new);
+        }
+    }
 }
 
 fn unique_signatures(
@@ -1467,23 +1790,11 @@ fn unique_signatures(
             }
         }
     }
-    let mut leftovers = [0, 0];
-    let mut remaining = [0, 0];
+    // 多个候选时只有两端唯一的相同签名可以直接确认。
     for (_, (old, new)) in signatures {
         if let ([old], [new]) = (old.as_slice(), new.as_slice()) {
             pairs.insert(*old, *new);
-        } else {
-            for (side, indices) in [old, new].into_iter().enumerate() {
-                leftovers[side] += indices.len();
-                if let [only] = indices.as_slice() {
-                    remaining[side] = *only;
-                }
-            }
         }
-    }
-    // 两端都曾有多个候选时，余下的声明也需要确证。
-    if leftovers == [1, 1] && old_items.len() == new_items.len() {
-        pairs.insert(remaining[0], remaining[1]);
     }
 }
 
@@ -1493,6 +1804,7 @@ fn paired_ranks(
     pair: &[Option<usize>],
 ) -> Vec<usize> {
     let mut ranks = vec![0; rows.len()];
+    // 只对两边都有的同级项计序号。插入、删除和明确跨父项移动不会改变其它项的顺序。
     for (parent, container) in rows.iter().enumerate() {
         let Some(other_parent) = pair[parent] else {
             continue;
@@ -1578,6 +1890,37 @@ fn pending_change<'a>(
     }
 }
 
+fn corresponding_call<'a>(
+    row: &OutlineRow<'a>,
+    other: &OutlineRow<'a>,
+) -> Option<ChangeSubject<'a>> {
+    let call = row.subject.expansion_call?;
+    let definition = other.subject.definition?;
+    if !std::ptr::eq(row.source?, other.source?)
+        || other.issue.is_some()
+        || definition.start_byte() > call.start_byte()
+        || call.end_byte() > definition.end_byte()
+    {
+        return None;
+    }
+    let mut subject = empty_subject(row.subject.kind.clone(), None);
+    subject.name = row.subject.name;
+    subject.module_path = other.subject.module_path.clone();
+    subject.expansion_call = Some(call);
+    Some(subject)
+}
+
+enum OutlineChange {
+    Pair(usize, usize),
+    Ambiguous(Unmatched),
+    Single {
+        first: usize,
+        second: usize,
+        index: usize,
+        added: bool,
+    },
+}
+
 fn publish_pairs<'a>(
     result: &mut Compared<'a>,
     before: &[OutlineRow<'a>],
@@ -1586,107 +1929,158 @@ fn publish_pairs<'a>(
     unmatched: Vec<Unmatched>,
     options: DiffOptions,
 ) {
-    let limit = options.changes;
     let ranks_before = paired_ranks(before, after, &pairs.before);
     let ranks_after = paired_ranks(after, before, &pairs.after);
-    let mut unmatched = unmatched.into_iter().collect::<VecDeque<_>>();
-    // 配对容器具有稳定顺序。先按旧端声明顺序交出两端都能读取的变化。
+    let same_edition = result.before.context.map(|context| context.edition)
+        == result.after.context.map(|context| context.edition);
+    let mut records = Vec::new();
     for (old, next) in pairs.before.iter().enumerate() {
-        let Some(new) = *next else { continue };
-        let a = &before[old];
-        let b = &after[new];
-        if old == 0 {
-            continue;
-        }
-        let order = pairs.before[a.parent] != Some(b.parent)
-            || ((options.order || a.ordered || b.ordered) && ranks_before[old] != ranks_after[new]);
-        let fields = changed_fields(a, b, order);
-        let old_scope = before[a.parent].subject.span;
-        let new_scope = after[b.parent].subject.span;
-        let change = if let Some(reason) = a.issue.or(b.issue) {
-            if reason == UncertainReason::SyntaxRecovery
-                && a.fields.signature == b.fields.signature
-                && fields.is_empty()
-                && a.coverage.is_none()
-                && b.coverage.is_none()
-            {
-                continue;
-            }
-            pending_change(
-                Some(a.subject()),
-                Some(b.subject()),
-                fields,
-                reason,
-                old_scope,
-                new_scope,
-            )
-        } else {
-            if fields.is_empty() {
-                continue;
-            }
-            let kind = if order {
-                ChangeKind::Moved
-            } else if fields.contains(&ChangeField::Name) {
-                ChangeKind::Renamed
-            } else {
-                ChangeKind::Changed
-            };
-            Change {
-                kind,
-                before: Some(a.subject()),
-                after: Some(b.subject()),
-                fields,
-                uncertainty: None,
-            }
-        };
-        if !save_change(result, limit, change) {
-            return;
+        if let Some(new) = *next {
+            records.push(((false, old), OutlineChange::Pair(old, new)));
         }
     }
-    while let Some(group) = unmatched.pop_front() {
-        let a = &before[group.before_scope];
-        let b = &after[group.after_scope];
+    for group in unmatched {
         if group.ambiguous {
-            let mut change = pending_change(
-                None,
-                None,
-                Vec::new(),
-                UncertainReason::Ambiguous,
-                a.subject.span,
-                b.subject.span,
-            );
-            let uncertainty = change.uncertainty.as_mut().expect("已构造待定组");
-            uncertainty
-                .before_candidates
-                .extend(group.before.into_iter().map(|idx| before[idx].subject()));
-            uncertainty
-                .after_candidates
-                .extend(group.after.into_iter().map(|idx| after[idx].subject()));
-            if !save_change(result, limit, change) {
-                return;
-            }
+            records.push(((false, group.before[0]), OutlineChange::Ambiguous(group)));
             continue;
         }
-        for (rows, candidates, other, is_after) in [
-            (before, group.before, b, false),
-            (after, group.after, a, true),
-        ] {
-            for idx in candidates {
-                let row = &rows[idx];
-                let (old, new) = if is_after {
-                    (None, Some(row.subject()))
-                } else {
-                    (Some(row.subject()), None)
-                };
-                let reason = row.issue.or(other.coverage).or_else(|| match row.role {
-                    "expansion" | "generated_file" => Some(UncertainReason::Expansion),
-                    _ => None,
+        for (indices, added) in [(group.before, false), (group.after, true)] {
+            for index in indices {
+                records.push((
+                    (added, index),
+                    OutlineChange::Single {
+                        first: group.before_scope,
+                        second: group.after_scope,
+                        index,
+                        added,
+                    },
+                ));
+            }
+        }
+    }
+    // 配对行和单侧行使用原视图的先序（preorder）。输出预算总是截取同一序列的前缀。
+    records.sort_unstable_by_key(|(order, _)| *order);
+    for (_, record) in records {
+        let change = match record {
+            OutlineChange::Pair(old, new) => {
+                let a = &before[old];
+                let b = &after[new];
+                if old == 0 && a.fields.docs.is_empty() && b.fields.docs.is_empty() {
+                    continue;
+                }
+                let order = pairs.before[a.parent] != Some(b.parent)
+                    || ((options.order || a.ordered || b.ordered)
+                        && ranks_before[old] != ranks_after[new]);
+                let fields = changed_fields(a, b, order);
+                let reason = a.issue.or(b.issue).or_else(|| {
+                    if a.role == "expansion"
+                        && a.subject.definition.is_some() != b.subject.definition.is_some()
+                    {
+                        Some(UncertainReason::Expansion)
+                    } else if a.role == "logical_module" {
+                        a.coverage.or(b.coverage)
+                    } else {
+                        None
+                    }
                 });
-                let change = if let Some(reason) = reason {
+                if let Some(reason) = reason {
+                    let fields = if reason == UncertainReason::Expansion {
+                        vec![ChangeField::Resolution]
+                    } else {
+                        fields
+                    };
+                    pending_change(
+                        Some(a.subject()),
+                        Some(b.subject()),
+                        fields,
+                        reason,
+                        a.subject.definition.or(before[a.parent].subject.span),
+                        b.subject.definition.or(after[b.parent].subject.span),
+                    )
+                } else {
+                    if fields.is_empty() {
+                        continue;
+                    }
+                    let kind = if order {
+                        ChangeKind::Moved
+                    } else if fields.contains(&ChangeField::Name) {
+                        ChangeKind::Renamed
+                    } else {
+                        ChangeKind::Changed
+                    };
+                    Change {
+                        kind,
+                        before: Some(a.subject()),
+                        after: Some(b.subject()),
+                        fields,
+                        uncertainty: None,
+                    }
+                }
+            }
+            OutlineChange::Ambiguous(group) => Change {
+                kind: ChangeKind::Uncertain,
+                before: None,
+                after: None,
+                fields: Vec::new(),
+                uncertainty: Some(UncertainChange {
+                    reason: UncertainReason::Ambiguous,
+                    before_scope: before[group.before_scope].subject.span,
+                    after_scope: after[group.after_scope].subject.span,
+                    before_candidates: group
+                        .before
+                        .into_iter()
+                        .map(|idx| before[idx].subject())
+                        .collect(),
+                    after_candidates: group
+                        .after
+                        .into_iter()
+                        .map(|idx| after[idx].subject())
+                        .collect(),
+                }),
+            },
+            OutlineChange::Single {
+                first,
+                second,
+                index,
+                added,
+            } => {
+                let a = &before[first];
+                let b = &after[second];
+                let (row, other) = if added {
+                    (&after[index], a)
+                } else {
+                    (&before[index], b)
+                };
+                if row.role == "expansion"
+                    && row.subject.definition.is_none()
+                    && row.issue.is_none()
+                {
+                    continue;
+                }
+                let call = if same_edition {
+                    corresponding_call(row, other)
+                } else {
+                    None
+                };
+                let (old, new) = if added {
+                    (call, Some(row.subject()))
+                } else {
+                    (Some(row.subject()), call)
+                };
+                let reason = row.issue.or(other.coverage).or_else(|| {
+                    if other.subject.activity == Some(ModuleActivity::Inactive) {
+                        Some(UncertainReason::Module(ModuleResolution::NotEvaluated))
+                    } else if matches!(row.role, "expansion" | "generated_file") {
+                        Some(UncertainReason::Expansion)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(reason) = reason {
                     pending_change(old, new, Vec::new(), reason, a.subject.span, b.subject.span)
                 } else {
                     Change {
-                        kind: if is_after {
+                        kind: if added {
                             ChangeKind::Added
                         } else {
                             ChangeKind::Removed
@@ -1696,11 +2090,11 @@ fn publish_pairs<'a>(
                         fields: Vec::new(),
                         uncertainty: None,
                     }
-                };
-                if !save_change(result, limit, change) {
-                    return;
                 }
             }
+        };
+        if !save_change(result, options.changes, change) {
+            return;
         }
     }
     // 部分区域即使未产生候选也必须保留部分完成状态。
@@ -1710,7 +2104,7 @@ fn publish_pairs<'a>(
         if let Some(reason) = before[0].coverage.or(after[0].coverage) {
             save_change(
                 result,
-                limit,
+                options.changes,
                 pending_change(
                     None,
                     None,
@@ -1731,6 +2125,27 @@ fn selection_tree<'a>(selection: &OutlineSelection<'a>) -> Option<&'a ModuleTree
     }
 }
 
+fn identical_outline<'a>(
+    before: &OutlineSelection<'a>,
+    after: &OutlineSelection<'a>,
+) -> Option<&'a FileOutline> {
+    let file = match (before, after) {
+        (OutlineSelection::File(before), OutlineSelection::File(after))
+            if std::ptr::eq(*before, *after) =>
+        {
+            *before
+        }
+        (OutlineSelection::Subtree(before), OutlineSelection::Subtree(after))
+            if before.index_in(after.file()) == after.index_in(after.file()) =>
+        {
+            before.file()
+        }
+        _ => return None,
+    };
+    file.diagnostics().is_empty().then_some(file)
+}
+
+// tests/diff.rs 通过 OutlineDiff::compare 验证明确映射、恢复、配置、生成来源、字段和预算。
 impl<'a> OutlineDiff<'a> {
     fn compare_inner(
         before: DiffInput<OutlineSelection<'a>>,
@@ -1741,12 +2156,51 @@ impl<'a> OutlineDiff<'a> {
         let mut old = OutlineSide::new(&before);
         let mut new = OutlineSide::new(&after);
         check_selection(&old, &new, &before.view, &after.view, options)?;
+        if mapping.is_empty() {
+            if let Some(file) = identical_outline(&before.view, &after.view) {
+                let file = PhysicalSelection {
+                    file,
+                    owner: None,
+                    tree: None,
+                    path: None,
+                    content: None,
+                    bounds: None,
+                };
+                old.file(physical_file(file));
+                new.file(physical_file(file));
+                return Ok(Self {
+                    result: Compared {
+                        before: old.side,
+                        after: new.side,
+                        changes: Vec::new(),
+                        status: DiffStatus::Complete,
+                    },
+                });
+            }
+        }
         let trees = [selection_tree(&before.view), selection_tree(&after.view)];
+        let selected_roots = mapping.is_empty()
+            && matches!(
+                (&before.view, &after.view),
+                (OutlineSelection::Subtree(_), OutlineSelection::Subtree(_))
+                    | (OutlineSelection::Module(_), OutlineSelection::Module(_))
+            );
+        let compare_expansions = [&before.view, &after.view].iter().any(|view| {
+            matches!(view, OutlineSelection::Module(selection) if selection.dependencies.is_some())
+        });
         let mut work = WorkBudget {
             remaining: options.elements,
         };
-        let old_complete = collect_outline(&mut old, before.view, options, &mut work).is_ok();
-        let new_complete = collect_outline(&mut new, after.view, options, &mut work).is_ok();
+        let old_complete = collect_outline(
+            &mut old,
+            before.view,
+            options,
+            compare_expansions,
+            &mut work,
+        )
+        .is_ok();
+        let new_complete =
+            collect_outline(&mut new, after.view, options, compare_expansions, &mut work).is_ok();
         let mut result = Compared {
             before: old.side,
             after: new.side,
@@ -1755,6 +2209,34 @@ impl<'a> OutlineDiff<'a> {
         };
         if !old_complete || !new_complete {
             result.status = DiffStatus::Limited(DiffLimit::Elements);
+            if selected_roots
+                && options.changes > 0
+                && result
+                    .before
+                    .files
+                    .iter()
+                    .chain(&result.after.files)
+                    .all(|file| file.diagnostics.is_empty())
+            {
+                if let (Some(old), Some(new)) = (old.rows.get(1), new.rows.get(1)) {
+                    if old.role == new.role
+                        && old.name_key == new.name_key
+                        && old.issue.is_none()
+                        && new.issue.is_none()
+                    {
+                        let fields = changed_fields(old, new, false);
+                        if !fields.is_empty() {
+                            result.changes.push(Change {
+                                kind: ChangeKind::Changed,
+                                before: Some(old.subject()),
+                                after: Some(new.subject()),
+                                fields,
+                                uncertainty: None,
+                            });
+                        }
+                    }
+                }
+            }
             return Ok(Self { result });
         }
         let mut pairs = OutlinePairs::new(old.rows.len(), new.rows.len());

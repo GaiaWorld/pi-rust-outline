@@ -11,7 +11,9 @@ use pi_rust_outline::diff::{
     SyntaxDiff, TextPatch,
 };
 use pi_rust_outline::inventory::{FileInventory, InventoryEntry, VirtualPath};
-use pi_rust_outline::module_tree::{BuildContext, ModuleBudget, ModuleSources, ModuleTree};
+use pi_rust_outline::module_tree::{
+    BuildContext, CfgSetting, ModuleBudget, ModuleSources, ModuleTree,
+};
 use pi_rust_outline::outline::{FileOutline, OutlineName, OutlineNode};
 use pi_rust_outline::source::{FileVersion, SourceText};
 use pi_rust_outline::submission::SourceSession;
@@ -19,7 +21,7 @@ use pi_rust_outline::syntax::{ParsedFile, RustEdition};
 
 const EDITION: RustEdition = RustEdition::Rust2021;
 
-// 用同一个文件标识创建两份显式的完整原文。
+// 使用固定的文件标识（file ID）与指定修订号（revision）创建完整原文。
 fn source(revision: u64, text: &str) -> Arc<SourceText> {
     Arc::new(
         SourceText::from_bytes(
@@ -50,7 +52,7 @@ fn named<'a>(file: &'a FileOutline, expected: &str) -> OutlineNode<'a> {
 }
 
 // @trace 1
-/// 文本编辑（text edit）只能以字符边界分割旧原文，重放得到实际的新原文。
+/// `TextPatch::between` 和 `apply` 在 UTF-8 字符边界重放精确文本编辑（text edit）。
 #[test]
 fn test_utf8_text_patch_uses_original_half_open_range() {
     let old = source(3, "秦 = 旧\r\n");
@@ -85,7 +87,7 @@ fn test_utf8_text_patch_uses_original_half_open_range() {
 }
 
 // @trace 2
-/// 具体语法树（CST）的词元变化、可选 trivia 和工作量边界可以分别读取。
+/// `SyntaxDiff::compare` 独立报告词元（token）变化并按选项跳过空白与注释（trivia）。
 #[test]
 fn test_syntax_diff_trivia_structure_and_boundaries() {
     let old = ParsedFile::parse(source(1, "fn f() { 22; }\n"), EDITION);
@@ -156,7 +158,7 @@ fn test_syntax_diff_trivia_structure_and_boundaries() {
 }
 
 // @trace 3
-/// 默认大纲跳过普通函数体和注释，可用实际条目一对一映射确认移动和改名。
+/// `OutlineDiff::compare` 使用明确映射（outline mapping）识别移动和改名。默认跳过普通函数体与注释。
 #[test]
 fn test_outline_fields_default_and_explicit_mapping() {
     let old = FileOutline::parse(
@@ -232,7 +234,7 @@ fn test_outline_fields_default_and_explicit_mapping() {
 }
 
 // @trace 4
-/// 只确认可配对的符号，恢复及同名不确定性不会变成未经确认的删除。
+/// `OutlineDiff::compare` 将语法恢复（error recovery）和同名候选保留为待定。
 #[test]
 fn test_outline_recovery_and_duplicates_preserve_only_known_changes() {
     let old = FileOutline::parse(
@@ -295,7 +297,7 @@ fn test_outline_recovery_and_duplicates_preserve_only_known_changes() {
 }
 
 // @trace 5
-/// 同一逻辑路径可切换外置定义，实际构建上下文分别保存。
+/// `OutlineDiff::compare` 保留同一逻辑路径切换的定义及两端实际构建上下文（build context）。
 #[test]
 fn test_logical_module_diff_reports_path_and_configurations() {
     let root = VirtualPath::new(0, "src/lib.rs").unwrap();
@@ -449,10 +451,108 @@ fn test_logical_module_diff_reports_path_and_configurations() {
         allowed.after().context.unwrap().target_triple,
         "wasm32-unknown-unknown"
     );
+    let version = |revision| FileVersion {
+        file_id: 1,
+        revision,
+    };
+    let cfg = [CfgSetting {
+        name: "first",
+        value: None,
+        enabled: true,
+    }];
+    let configured = BuildContext {
+        cfg: &cfg,
+        ..context
+    };
+    session
+        .submit(
+            version(3),
+            concat!(
+                "#[cfg(first)] #[path=\"cache.rs\"] pub mod cache; ",
+                "#[cfg(not(first))] #[path=\"cache_v2.rs\"] pub mod cache;"
+            )
+            .as_bytes()
+            .to_vec(),
+        )
+        .unwrap();
+    let capture = ModuleSources::capture(&inventory, &session, []).unwrap();
+    let old = ModuleTree::build(&capture, configured, budget).unwrap();
+    let new = ModuleTree::build(&capture, context, budget).unwrap();
+    for steps in [&path[..], &[][..]] {
+        let request = |tree| {
+            OutlineSelection::Module(ModuleSelection {
+                tree,
+                target: "sample/lib",
+                configuration: "default",
+                path: steps,
+                descendants: true,
+                dependencies: None,
+            })
+        };
+        let diff = OutlineDiff::compare(
+            side(4, request(&old)),
+            side(5, request(&new)),
+            DiffOptions::default(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(diff.status(), DiffStatus::Complete);
+        assert!(diff.changes().iter().any(|change| {
+            change.fields.contains(&ChangeField::Origin)
+                && change
+                    .before
+                    .as_ref()
+                    .and_then(|entry| entry.path)
+                    .map(VirtualPath::relative)
+                    == Some("src/cache.rs")
+                && change
+                    .after
+                    .as_ref()
+                    .and_then(|entry| entry.path)
+                    .map(VirtualPath::relative)
+                    == Some("src/cache_v2.rs")
+        }));
+    }
+
+    session
+        .submit(
+            version(4),
+            b"#[cfg(first)] mod cache { pub fn entry() {} }".to_vec(),
+        )
+        .unwrap();
+    let capture = ModuleSources::capture(&inventory, &session, []).unwrap();
+    let old = ModuleTree::build(&capture, configured, budget).unwrap();
+    let new = ModuleTree::build(&capture, context, budget).unwrap();
+    let full = |tree| {
+        OutlineSelection::Module(ModuleSelection {
+            tree,
+            target: "sample/lib",
+            configuration: "default",
+            path: &[],
+            descendants: true,
+            dependencies: None,
+        })
+    };
+    let diff = OutlineDiff::compare(
+        side(6, full(&old)),
+        side(7, full(&new)),
+        DiffOptions::default(),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(diff.status(), DiffStatus::Partial);
+    assert!(diff
+        .changes()
+        .iter()
+        .all(|change| change.kind != ChangeKind::Removed));
+    assert!(diff.changes().iter().any(|change| {
+        change.kind == ChangeKind::Uncertain
+            && change.before.as_ref().and_then(|entry| entry.name) == Some("entry")
+    }));
 }
 
 // @trace 6
-/// 文档、初始化和同级重排的选择各自在真实大纲结构中生效。
+/// `OutlineDiff::compare` 按选项报告文档注释（doc comment）、初始化表达式和同级重排。
 #[test]
 fn test_outline_options_choose_documentation_initializers_and_order() {
     let before = FileOutline::parse(
@@ -511,7 +611,7 @@ fn test_outline_options_choose_documentation_initializers_and_order() {
 }
 
 // @trace 7
-/// 新版仍在接收时，旧已发布定义可定位但不用于确认当前版本已经完整。
+/// `OutlineDiff::compare` 在接收新版时将已发布的旧定义保留为可定位的待定（uncertainty）结果。
 #[test]
 fn test_pending_newer_publication_does_not_confirm_an_unchanged_module() {
     use pi_rust_outline::diff::UncertainReason;
@@ -608,4 +708,345 @@ fn test_pending_newer_publication_does_not_confirm_an_unchanged_module() {
         .changes()
         .iter()
         .all(|change| change.kind != ChangeKind::Removed));
+}
+
+// @trace 8
+/// `OutlineDiff::compare` 在宏展开（macro expansion）内容互换时保留原调用和生成文件。
+#[test]
+fn test_expansion_changes_remain_bound_to_the_original_call() {
+    use pi_rust_outline::dependencies::{
+        CrateDependencies, DependencyFacts, ExpansionEvidence, ExpansionFragment, FileReferences,
+        ReferenceKind,
+    };
+
+    let root = VirtualPath::new(0, "lib.rs").unwrap();
+    let first_path = VirtualPath::new(0, "first.rs").unwrap();
+    let second_path = VirtualPath::new(0, "second.rs").unwrap();
+    let entries = [(1, &root), (2, &first_path), (3, &second_path)].map(|(file_id, path)| {
+        InventoryEntry::File {
+            path: path.clone(),
+            file_id,
+            rust: None,
+        }
+    });
+    let inventory =
+        Arc::new(FileInventory::new(entries, [VirtualPath::new(0, "").unwrap()]).unwrap());
+    let mut session = SourceSession::new(Arc::clone(&inventory), 4096);
+    let original = session
+        .submit(
+            FileVersion {
+                file_id: 1,
+                revision: 1,
+            },
+            b"include!(\"first.rs\");\ninclude!(\"second.rs\");".to_vec(),
+        )
+        .unwrap();
+    let old_first = session
+        .submit(
+            FileVersion {
+                file_id: 2,
+                revision: 1,
+            },
+            b"const X: u8 = 1;".to_vec(),
+        )
+        .unwrap();
+    let old_second = session
+        .submit(
+            FileVersion {
+                file_id: 3,
+                revision: 1,
+            },
+            b"const Y: u8 = 2;".to_vec(),
+        )
+        .unwrap();
+    let before = ModuleSources::capture(&inventory, &session, []).unwrap();
+    let new_first = session
+        .submit(
+            FileVersion {
+                file_id: 2,
+                revision: 2,
+            },
+            b"const Y: u8 = 2;".to_vec(),
+        )
+        .unwrap();
+    let new_second = session
+        .submit(
+            FileVersion {
+                file_id: 3,
+                revision: 2,
+            },
+            b"const X: u8 = 1;".to_vec(),
+        )
+        .unwrap();
+    let after = ModuleSources::capture(&inventory, &session, []).unwrap();
+    let context = BuildContext {
+        crate_instance_id: 7,
+        root: &root,
+        edition: EDITION,
+        target_triple: "x86_64-unknown-linux-gnu",
+        compilation_mode: "library",
+        cfg_source: "test",
+        cfg_complete: true,
+        cfg: &[],
+        path_mappings: &[],
+    };
+    let budget = ModuleBudget {
+        files: 8,
+        nodes: NonZeroU32::new(8).unwrap(),
+        candidates: 16,
+    };
+    let old_tree = ModuleTree::build(&before, context, budget).unwrap();
+    let new_tree = ModuleTree::build(&after, context, budget).unwrap();
+    let references = FileReferences::from_syntax(&ParsedFile::parse(original, EDITION));
+    let calls = references
+        .references()
+        .filter(|reference| {
+            matches!(
+                reference.kind(),
+                ReferenceKind::MacroCall(ExpansionFragment::Items)
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 2);
+
+    // 将一个真实原调用关联到指定生成文件（generated file）的完整原文。
+    fn evidence<'a>(
+        module: pi_rust_outline::module_tree::ModuleNode<'a>,
+        call: pi_rust_outline::dependencies::SourceReference<'a>,
+        generated_path: &'a VirtualPath,
+        generated_source: &'a SourceText,
+    ) -> ExpansionEvidence<'a> {
+        ExpansionEvidence {
+            module,
+            call,
+            generated_path,
+            generated_source,
+            generated_span: generated_source
+                .span(0, generated_source.text().len() as u32)
+                .unwrap(),
+            fragment: ExpansionFragment::Items,
+            references: None,
+            mappings: &[],
+            origin: "test",
+        }
+    }
+    let old_facts = [
+        evidence(old_tree.root(), calls[0], &first_path, &old_first),
+        evidence(old_tree.root(), calls[1], &second_path, &old_second),
+    ];
+    let new_facts = [
+        evidence(new_tree.root(), calls[0], &first_path, &new_first),
+        evidence(new_tree.root(), calls[1], &second_path, &new_second),
+    ];
+    let old_deps = CrateDependencies::capture(
+        &old_tree,
+        &[],
+        [&references],
+        DependencyFacts {
+            expansions: &old_facts,
+            ..DependencyFacts::default()
+        },
+    )
+    .unwrap();
+    let new_deps = CrateDependencies::capture(
+        &new_tree,
+        &[],
+        [&references],
+        DependencyFacts {
+            expansions: &new_facts,
+            ..DependencyFacts::default()
+        },
+    )
+    .unwrap();
+    let select = |tree, dependencies| {
+        OutlineSelection::Module(ModuleSelection {
+            tree,
+            dependencies,
+            target: "test/lib",
+            configuration: "default",
+            path: &[],
+            descendants: true,
+        })
+    };
+    let diff = OutlineDiff::compare(
+        side(1, select(&old_tree, Some(&old_deps))),
+        side(2, select(&new_tree, Some(&new_deps))),
+        DiffOptions::default(),
+        &[],
+    )
+    .unwrap();
+    let expansions = diff
+        .changes()
+        .iter()
+        .filter(|change| {
+            change
+                .before
+                .as_ref()
+                .is_some_and(|entry| entry.expansion_call.is_some())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(expansions.len(), 2);
+    for change in expansions {
+        let old = change.before.as_ref().unwrap();
+        let new = change.after.as_ref().unwrap();
+        assert_eq!(old.expansion_call, new.expansion_call);
+        assert_eq!(old.path, new.path);
+        assert!(change.fields.contains(&ChangeField::Signature));
+    }
+
+    let without_evidence = OutlineDiff::compare(
+        side(1, select(&old_tree, Some(&old_deps))),
+        side(2, select(&new_tree, None)),
+        DiffOptions::default(),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(without_evidence.status(), DiffStatus::Partial);
+    assert_eq!(
+        without_evidence
+            .changes()
+            .iter()
+            .filter(|change| {
+                change.kind == ChangeKind::Uncertain
+                    && change
+                        .before
+                        .as_ref()
+                        .is_some_and(|entry| entry.expansion_call.is_some())
+            })
+            .count(),
+        2
+    );
+}
+
+// @trace 9
+/// `OutlineDiff::compare` 在零预算（budget）下确认相同且完备的选区，并保留两端原文。
+#[test]
+fn test_same_complete_outline_needs_no_scan_and_keeps_both_sources() {
+    let file = FileOutline::parse(source(16, "pub fn kept() {}"), EDITION);
+    let diff = OutlineDiff::compare(
+        side(1, OutlineSelection::Subtree(named(&file, "kept"))),
+        side(2, OutlineSelection::Subtree(named(&file, "kept"))),
+        DiffOptions {
+            elements: 0,
+            changes: 0,
+            ..DiffOptions::default()
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(diff.status(), DiffStatus::Complete);
+    assert!(diff.changes().is_empty());
+    assert!(std::ptr::eq(diff.before().files[0].source, file.source()));
+    assert!(std::ptr::eq(diff.after().files[0].source, file.source()));
+}
+
+// @trace 10
+/// `OutlineDiff::compare` 保持选区（selection）的半开边界及文件内声明顺序。
+#[test]
+fn test_subtree_excludes_later_diagnostics_and_output_orders_new_items() {
+    let old = FileOutline::parse(source(1, "fn kept() {}"), EDITION);
+    let new = FileOutline::parse(source(2, "fn kept() {}?"), EDITION);
+    assert_eq!(new.diagnostics().len(), 1);
+    assert_eq!(new.diagnostics()[0].span().unwrap().start_byte(), 12);
+    let diff = OutlineDiff::compare(
+        side(1, OutlineSelection::Subtree(named(&old, "kept"))),
+        side(2, OutlineSelection::Subtree(named(&new, "kept"))),
+        DiffOptions::default(),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(diff.status(), DiffStatus::Complete);
+    assert!(diff.changes().is_empty());
+    assert_eq!(diff.after().files[0].diagnostics.len(), 1);
+
+    let first = FileOutline::parse(source(3, ""), EDITION);
+    let second = FileOutline::parse(source(4, "fn z() {} fn a() {}"), EDITION);
+    let diff = OutlineDiff::compare(
+        side(3, OutlineSelection::File(&first)),
+        side(4, OutlineSelection::File(&second)),
+        DiffOptions::default(),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(diff.status(), DiffStatus::Complete);
+    assert_eq!(
+        diff.changes()
+            .iter()
+            .map(|change| change.after.as_ref().unwrap().name.unwrap())
+            .collect::<Vec<_>>(),
+        ["z", "a"]
+    );
+    let limited = OutlineDiff::compare(
+        side(3, OutlineSelection::File(&first)),
+        side(4, OutlineSelection::File(&second)),
+        DiffOptions {
+            changes: 1,
+            ..DiffOptions::default()
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(limited.status(), DiffStatus::Limited(DiffLimit::Changes));
+    assert_eq!(limited.changes()[0].after.as_ref().unwrap().name, Some("z"));
+
+    let old = FileOutline::parse(source(5, "fn kept(x: u8) {}"), EDITION);
+    let new = FileOutline::parse(source(6, "fn kept(x: u64) { fn nested() {} }"), EDITION);
+    let limited = OutlineDiff::compare(
+        side(5, OutlineSelection::Subtree(named(&old, "kept"))),
+        side(6, OutlineSelection::Subtree(named(&new, "kept"))),
+        DiffOptions {
+            elements: 20,
+            ..DiffOptions::default()
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(limited.status(), DiffStatus::Limited(DiffLimit::Elements));
+    assert_eq!(limited.changes().len(), 1);
+    assert_eq!(limited.changes()[0].fields, [ChangeField::Signature]);
+}
+
+// @trace 11
+/// `OutlineDiff::compare` 从文件和内联模块读取各自的内层文档注释（inner doc comment）。
+#[test]
+fn test_file_and_module_docs_keep_their_original_owners() {
+    let old = FileOutline::parse(
+        source(
+            1,
+            "//! crate old\nmod inner { //! module old\nfn contained() {}\n}",
+        ),
+        EDITION,
+    );
+    let new = FileOutline::parse(
+        source(
+            2,
+            "//! crate new\nmod inner { //! module new\nfn contained() {}\n}",
+        ),
+        EDITION,
+    );
+    let diff = OutlineDiff::compare(
+        side(1, OutlineSelection::File(&old)),
+        side(2, OutlineSelection::File(&new)),
+        DiffOptions {
+            docs: true,
+            ..DiffOptions::default()
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(diff.status(), DiffStatus::Complete);
+    assert_eq!(diff.changes().len(), 2);
+    let docs = diff
+        .changes()
+        .iter()
+        .map(|change| {
+            assert_eq!(change.fields, [ChangeField::Docs]);
+            let subject = change.after.as_ref().unwrap();
+            (subject.name, new.source().slice(subject.docs[0]).unwrap())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        docs,
+        [(None, "//! crate new"), (Some("inner"), "//! module new")]
+    );
 }
