@@ -21,10 +21,12 @@ use pi_rust_outline::views::{
 
 const EDITION: RustEdition = RustEdition::Rust2021;
 
+// 固定虚拟根，便于独立比较文件位置。
 fn path(relative: &str) -> VirtualPath {
     VirtualPath::new(0, relative).unwrap()
 }
 
+// 所有用例通过同一结构登记存在及未发布的文件。
 fn inventory() -> Arc<FileInventory> {
     Arc::new(
         FileInventory::new(
@@ -45,12 +47,14 @@ fn inventory() -> Arc<FileInventory> {
     )
 }
 
+// 用真实会话入口发布指定版本的原文。
 fn put(input: &mut SourceSession, file_id: u64, revision: u64, text: &str) -> FileVersion {
     let version = FileVersion { file_id, revision };
     input.submit(version, text.as_bytes().to_vec()).unwrap();
     version
 }
 
+// 明确每项请求的 Rust 版本（edition）。
 fn want(file_id: u64, views: RetainedViews) -> ViewRequest {
     ViewRequest {
         file_id,
@@ -59,6 +63,7 @@ fn want(file_id: u64, views: RetainedViews) -> ViewRequest {
     }
 }
 
+// 普通用例用足够预算，资源上限由专门用例验证。
 fn ample() -> CacheBudget {
     CacheBudget {
         files: 20,
@@ -297,6 +302,19 @@ fn test_cache_reports_budget_and_missing_without_inventing_files() {
         .nodes()
         .next()
         .is_none());
+    let by_count = ViewSnapshot::capture(
+        3,
+        &inventory,
+        &session,
+        None,
+        &wanted,
+        CacheBudget {
+            files: 1,
+            source_bytes: u64::MAX,
+        },
+    )
+    .unwrap();
+    assert_eq!(by_count.cache(), snap.cache());
     let duplicated = [
         wanted[1],
         ViewRequest {
@@ -331,6 +349,22 @@ fn test_walk_pages_remain_in_original_selection_and_do_not_read_ahead() {
         EDITION,
     );
     let root = parsed.root();
+    let token = syntax_walk(parsed.root())
+        .find(|(_, element)| element.is_token())
+        .unwrap()
+        .1;
+    let original_token = token.span();
+    let token_walk = syntax_walk(token).collect::<Vec<_>>();
+    assert_eq!(token_walk.len(), 1);
+    assert_eq!(token_walk[0].0, 0);
+    assert!(token_walk[0].1.is_token());
+    assert_eq!(token_walk[0].1.span(), original_token);
+    let depths: Vec<_> = syntax_walk(parsed.root())
+        .map(|(depth, element)| (depth, element.kind_name()))
+        .collect();
+    assert!(depths
+        .iter()
+        .any(|(depth, kind)| *depth == 4 && kind == "LET_STMT"));
     let function = root
         .children()
         .find(|element| element.kind_name() == "FN")
@@ -362,9 +396,11 @@ fn test_walk_pages_remain_in_original_selection_and_do_not_read_ahead() {
     assert_eq!(reconstructed, original);
 
     let read_count = Cell::new(0);
-    let input = [1, 2]
-        .into_iter()
-        .inspect(|_| read_count.set(read_count.get() + 1));
+    let mut input = [1, 2].into_iter();
+    let input = std::iter::from_fn(|| {
+        read_count.set(read_count.get() + 1);
+        input.next()
+    });
     let mut pages = Pages::new(input);
     assert_eq!(
         pages.next_page(NonZeroUsize::new(1).unwrap(), None).items,
@@ -378,8 +414,43 @@ fn test_walk_pages_remain_in_original_selection_and_do_not_read_ahead() {
         pages.next_page(NonZeroUsize::new(1).unwrap(), None).items,
         [2]
     );
+    assert_eq!(read_count.get(), 2);
+    assert_eq!(
+        pages
+            .next_page(NonZeroUsize::new(1).unwrap(), Some(&mut || true))
+            .status,
+        PageStatus::Cancelled
+    );
+    assert_eq!(read_count.get(), 2);
     assert_eq!(
         pages.next_page(NonZeroUsize::new(1).unwrap(), None).status,
         PageStatus::Complete
+    );
+    assert_eq!(read_count.get(), 3);
+    assert_eq!(
+        pages
+            .next_page(
+                NonZeroUsize::new(1).unwrap(),
+                Some(&mut || panic!("完成后不应调用"))
+            )
+            .status,
+        PageStatus::Complete
+    );
+    assert_eq!(read_count.get(), 3);
+
+    let mut pages = Pages::new(10..13);
+    let mut checks = 0;
+    let partial = pages.next_page(
+        NonZeroUsize::new(3).unwrap(),
+        Some(&mut || {
+            checks += 1;
+            checks == 2
+        }),
+    );
+    assert_eq!(partial.status, PageStatus::Cancelled);
+    assert_eq!(partial.items, [10]);
+    assert_eq!(
+        pages.next_page(NonZeroUsize::new(8).unwrap(), None).items,
+        [11, 12]
     );
 }

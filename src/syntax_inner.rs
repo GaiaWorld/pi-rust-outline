@@ -81,6 +81,7 @@ fn walk_elements_inner<'a>(
     let parsed = root.parsed;
     let mut walk = root.element.as_node().map(SyntaxNode::preorder_with_tokens);
     let mut token = if walk.is_none() { Some(root) } else { None };
+    // 进入事件先报告当前位置的深度（depth），退出事件恢复到父节点。
     let mut depth = 0;
     std::iter::from_fn(move || {
         let Some(walk) = walk.as_mut() else {

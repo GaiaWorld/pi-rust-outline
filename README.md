@@ -12,7 +12,7 @@
 
 ## Cargo 功能开关（feature）
 
-默认构建提供文件清单（inventory）、源码输入和文件内容提交（file content submission）。启用 `syntax` 功能开关（feature）可使用单文件解析（single-file parsing）、单文件大纲（file outline）、目录大纲（directory outline）、逻辑模块树（logical module tree）、注释提取（comment extraction）及外部库依赖（external crate dependency）查询。固定版 `ra_ap_syntax 0.0.369` 解析器（parser）要求 Rust 1.98 或更高版本。
+默认构建提供文件清单（inventory）、源码输入和文件内容提交（file content submission）。启用 `syntax` 功能开关（feature）可使用单文件解析（single-file parsing）、单文件大纲（file outline）、目录大纲（directory outline）、逻辑模块树（logical module tree）、注释提取（comment extraction）、外部库依赖（external crate dependency）查询，以及快照（snapshot）和分页（pagination）。固定版 `ra_ap_syntax 0.0.369` 解析器（parser）要求 Rust 1.98 或更高版本。
 
 启用 `syntax` 时，在最终应用的 `Cargo.toml` 中使用以下配置。
 

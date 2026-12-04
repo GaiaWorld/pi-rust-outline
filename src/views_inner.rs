@@ -51,6 +51,7 @@ impl<'a> ViewSnapshot<'a> {
             };
             let bytes = source.text().len() as u64;
             if stopped || files_left == 0 || bytes > bytes_left {
+                // 保留已按顺序接纳的请求，预算停止后无需考虑后续请求的原文大小。
                 stopped = true;
                 cache.push(CacheEntry {
                     request,
@@ -262,6 +263,7 @@ impl<I: Iterator> Pages<I> {
             };
         }
         for _ in 0..limit.get() {
+            // 先询问停止回调（callback），以免取消时提前消费原迭代器。
             if stop.as_mut().is_some_and(|check| check()) {
                 return Page {
                     items,
