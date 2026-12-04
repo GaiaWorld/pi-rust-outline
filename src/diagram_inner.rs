@@ -329,7 +329,13 @@ impl Line<'_> {
             resolution => write!(self, "{resolution:?}")?,
         }
         self.write_char(']')?;
-        self.state(module.content().map(|content| content.latest), detail)
+        self.state(module.content().map(|content| content.latest), detail)?;
+        if detail == DiagramDetail::Full {
+            if let Some(declaration) = module.declaration() {
+                self.contents(declaration.file().source(), declaration.signature_span())?;
+            }
+        }
+        Ok(())
     }
 
     fn outline(&mut self, node: &OutlineNode<'_>, detail: DiagramDetail) -> fmt::Result {

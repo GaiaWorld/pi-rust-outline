@@ -302,6 +302,7 @@ fn test_directory_and_module_diagrams_keep_real_paths_and_dependency_identity() 
     assert!(graph.text().contains("missing"));
     assert!(graph.text().contains("Missing"));
     assert!(graph.text().contains("pkg-id"));
+    assert!(graph.text().contains("pub mod codec"));
     assert!(graph
         .text()
         .lines()
