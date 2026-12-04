@@ -2,9 +2,10 @@
 
 use crate::dependencies::CrateDependencies;
 use crate::inventory::VirtualPath;
-use crate::module_tree::{BuildContext, ModuleActivity, ModuleResolution, ModuleTree};
+use crate::module_tree::{BuildContext, ModuleActivity, ModuleNode, ModuleResolution, ModuleTree};
 use crate::outline::{FileOutline, OutlineNode};
 use crate::source::{SourceSpan, SourceText};
+use crate::submission::FileContentStatus;
 use crate::syntax::{RustEdition, SyntaxDiagnostic, SyntaxElement};
 use std::fmt;
 
@@ -22,11 +23,16 @@ pub struct DiffInput<T> {
 pub struct ModuleSelection<'a> {
     /// 此端的逻辑模块树（logical module tree）。
     pub tree: &'a ModuleTree<'a>,
+    /// 宿主在各次快照内使用的稳定软件包与目标身份。
+    pub target: &'a str,
+    /// 宿主交出的稳定请求身份，包含用户选择的功能开关（feature）等请求参数。
+    /// 构建脚本（build script）产生的有效配置变化仍由实际构建上下文保留。
+    pub configuration: &'a str,
     /// 从根起按逻辑名称进入相应模块。空切片选择根。
     pub path: &'a [ModulePathStep<'a>],
     /// 一并比较可以确认的子模块。
     pub descendants: bool,
-    /// 此端适用的已提供生成来源，可省略。
+    /// 此端适用的已提供生成来源，可省略。若提供则须使用 `tree` 这棵实际树。
     pub dependencies: Option<&'a CrateDependencies<'a>>,
 }
 
@@ -56,6 +62,10 @@ pub struct OutlineMapping<'a> {
     pub before: OutlineNode<'a>,
     /// 新范围内的条目。
     pub after: OutlineNode<'a>,
+    /// 旧声明在逻辑大纲中所属的确切模块实例。有多处归属时必须提供。
+    pub before_module: Option<ModuleNode<'a>>,
+    /// 新声明在逻辑大纲中所属的确切模块实例。有多处归属时必须提供。
+    pub after_module: Option<ModuleNode<'a>>,
 }
 
 // @trace 2
@@ -72,9 +82,10 @@ pub struct DiffOptions {
     pub initializers: bool,
     /// 允许明确配对不同编译实例（crate instance）的目标配置。
     pub different_configuration: bool,
-    /// 可检查的节点、词元及条目总数。达到预算时可能返回可读的部分结果。
+    /// 可检查的元素总数，含模块候选、节点、词元、条目及显式映射。
+    /// 首次需要超过时停止处理。词元文字的字节数由原文的接受上限约束。
     pub elements: u32,
-    /// 可返回的差异（diff）记录数。
+    /// 可返回的差异（diff）记录数。确认差异、待定组和粗粒度替换均按一条计。
     pub changes: u32,
 }
 
@@ -101,8 +112,18 @@ pub enum DiffStatus {
     Complete,
     /// 有未能确认的匹配或覆盖范围，已知变化仍可读。
     Partial,
-    /// 元素或输出条数预算已停止处理。语法可返回粗粒度替换。
-    Limited,
+    /// 元素或输出条数预算已停止处理。语法可返回计入输出的粗粒度替换。
+    Limited(DiffLimit),
+}
+
+/// 首次需要超过的比较预算（budget）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum DiffLimit {
+    /// 达到预算后仍有候选路径、语法元素、声明、词元或映射须核验。
+    Elements,
+    /// 已提交的记录达到上限，另有须发布的变化。
+    Changes,
 }
 
 /// 一条结构差异（structural difference）的已确认或待定类别。
@@ -133,8 +154,10 @@ pub enum ChangeField {
     Kind,
     /// 实体名称变化。
     Name,
-    /// 大纲签名（signature）或可见性（visibility）变化。
+    /// 大纲签名（signature）变化。可见性有独立字段。
     Signature,
+    /// 可见性（visibility）变化。
+    Visibility,
     /// 属性（attribute）或文档注释变化的属性范围。
     Attributes,
     /// 文档注释变化。
@@ -161,6 +184,14 @@ pub struct ChangeSubject<'a> {
     pub span: Option<SourceSpan>,
     /// 适用于此条目时的原始签名（signature）。
     pub signature: Option<&'a str>,
+    /// 声明可见性的原文位置。
+    pub visibility: Option<SourceSpan>,
+    /// 逻辑投影中所在模块的名称及块位置。独立的物理文件范围返回 `None`。
+    pub module_path: Option<Vec<ModulePathStep<'a>>>,
+    /// 由宿主提供的生成证据来源。
+    pub generation_origin: Option<&'a str>,
+    /// 生成实体所属的原宏调用或属性范围。
+    pub expansion_call: Option<SourceSpan>,
     /// 能确定时的定义或生成源码的虚拟路径（virtual path）。
     pub path: Option<&'a VirtualPath>,
     /// 定义或生成源码所在的具体位置。
@@ -175,6 +206,8 @@ pub struct ChangeSubject<'a> {
     pub activity: Option<ModuleActivity>,
     /// 对逻辑模块已知的模块解析结果（module resolution）。
     pub resolution: Option<ModuleResolution>,
+    /// 当前模块的内容状态，含已选文件尚未发布时的状态。
+    pub content: Option<FileContentStatus<'a>>,
 }
 
 /// 结构化差异（diff），某侧实体无法确认或不在该侧时可为空。
@@ -187,6 +220,93 @@ pub struct Change<'a> {
     pub after: Option<ChangeSubject<'a>>,
     /// 已核的变化内容或待定原因涉及的字段。
     pub fields: Vec<ChangeField>,
+    /// 不能确认匹配或范围时的原因和相关候选。
+    pub uncertainty: Option<UncertainChange<'a>>,
+}
+
+/// 不能确认匹配或范围时的明确原因。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum UncertainReason {
+    /// 同一容器内有多个不能唯一配对的实体。
+    Ambiguous,
+    /// 语法恢复（error recovery）使范围或声明缺项无法确定。
+    SyntaxRecovery,
+    /// 本次构建条件尚待确定。
+    Configuration,
+    /// 源文件的清单覆盖范围尚待确定。
+    Inventory,
+    /// 文件已知，等待读取成功发布的原文。
+    Source,
+    /// 原文件可用，尚无法取得对应调用的生成来源。
+    Expansion,
+    /// 模块仍有明确的其它未解析状态。
+    Module(ModuleResolution),
+}
+
+/// 可进一步查询的两侧待定范围及同一候选组。
+///
+/// 有唯一可定位的成员时可从 [`Change::before`] 或 [`Change::after`] 取得。
+/// 有多个候选时该组的成员由本类型给出。
+pub struct UncertainChange<'a> {
+    /// 当前结论待定的直接原因。
+    pub reason: UncertainReason,
+    /// 旧容器的源码位置，若已有且可定位。
+    pub before_scope: Option<SourceSpan>,
+    /// 新容器的源码位置，若已有且可定位。
+    pub after_scope: Option<SourceSpan>,
+    /// 属于当前组的旧候选。
+    pub before_candidates: Vec<ChangeSubject<'a>>,
+    /// 属于当前组的新候选。
+    pub after_candidates: Vec<ChangeSubject<'a>>,
+}
+
+/// 比较的一侧明确选定的逻辑身份，含请求及实际构建选择。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ModuleIdentity<'a> {
+    /// 宿主给出的稳定软件包及目标。
+    pub target: &'a str,
+    /// 宿主给出的稳定配置请求。
+    pub configuration: &'a str,
+    /// 在此端上下文实际使用的编译实例编号。
+    pub crate_instance_id: u64,
+    /// 实际目标三元组（target triple）。
+    pub target_triple: &'a str,
+    /// 实际编译模式（compilation mode）。
+    pub compilation_mode: &'a str,
+    /// Rust 解析规则（edition）。
+    pub edition: RustEdition,
+    /// 实际解析请求的逻辑路径，含该侧的块定位。
+    pub path: &'a [ModulePathStep<'a>],
+    /// 是否请求一并比较下级。
+    pub descendants: bool,
+}
+
+/// 错误结果中保留的实际比较选择。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiffScope<'a> {
+    /// 原请求的快照编号。
+    pub snapshot: u64,
+    /// 独立文件或条目的原始范围。
+    pub span: Option<SourceSpan>,
+    /// 对逻辑模块请求保留实际身份，即使尚未取得定义。
+    pub module: Option<ModuleIdentity<'a>>,
+}
+
+/// 默认比较模式下两端请求的不一致项。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ConfigurationMismatch {
+    /// 软件包或 Cargo 目标的稳定身份不同。
+    Target,
+    /// 配置请求的稳定身份不同。
+    Request,
+    /// 实际目标三元组不同。
+    Triple,
+    /// 编译模式不同。
+    Mode,
+    /// Rust 解析规则不同。
+    Edition,
 }
 
 // @trace 4
@@ -198,6 +318,8 @@ pub struct DiffFile<'a> {
     pub edition: RustEdition,
     /// 该结果的语法诊断（syntax diagnostic）。
     pub diagnostics: &'a [SyntaxDiagnostic],
+    /// 逻辑模块捕获时的最新文件状态。独立文件比较没有相应会话状态。
+    pub content: Option<FileContentStatus<'a>>,
     /// 宿主给出的虚拟路径。独立文件可以没有路径。
     pub path: Option<&'a VirtualPath>,
 }
@@ -212,6 +334,8 @@ pub struct DiffSide<'a> {
     pub files: Vec<DiffFile<'a>>,
     /// 逻辑模块一侧的实际构建上下文。
     pub context: Option<BuildContext<'a>>,
+    /// 调用方选择的逻辑模块身份，包含未知或暂缺定义时的原请求。
+    pub module: Option<ModuleIdentity<'a>>,
 }
 
 struct Compared<'a> {
@@ -233,15 +357,23 @@ pub struct OutlineDiff<'a> {
 
 // @trace 5
 /// 比较的两端无法应用同一请求，或提供了无效配对。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 #[non_exhaustive]
-pub enum DiffError {
-    /// 文件层和逻辑模块层选区不兼容，或两端模块递归选择不同。
-    Selection,
-    /// 默认模式下两端的编译实例或目标配置不能配对。
-    Configuration,
-    /// 模块侧的依赖证据非同一树。
-    Dependencies,
+pub enum DiffError<'a> {
+    /// 文件层和逻辑模块层选区不兼容，或模块选择的路径／递归规则不同。
+    Selection(Box<[DiffScope<'a>; 2]>),
+    /// 默认模式下两端请求不能配对。
+    Configuration {
+        /// 首个无法配对的条件。
+        mismatch: ConfigurationMismatch,
+        /// 原顺序保存的两端选择。
+        scopes: Box<[DiffScope<'a>; 2]>,
+    },
+    /// 模块侧的依赖证据属于另一棵树。
+    Dependencies {
+        /// 给出不相容证据的端点。
+        scope: Box<DiffScope<'a>>,
+    },
     /// 第几条明确声明映射无效、重复或不在选择中。
     Mapping(usize),
     /// 文本补丁（text patch）的旧原文不是创建时的原对象。
@@ -318,14 +450,15 @@ impl<'a> OutlineDiff<'a> {
     // @trace 8
     /// 比较两侧文件、条目或逻辑模块中的大纲。
     ///
-    /// 显式映射仅在当前两侧的真实条目间成立，并须一对一。可部分确认的结构继续
+    /// 显式映射仅在当前两侧的真实条目间成立，并须一对一。映射在完整扫描后校验。
+    /// 需要超过扫描预算时返回 `Limited(Elements)`，映射判据可能尚未齐备。已可确认的结构继续
     /// 比较，受恢复、等待或冲突影响的缺项保留待定状态。
     pub fn compare(
         before: DiffInput<OutlineSelection<'a>>,
         after: DiffInput<OutlineSelection<'a>>,
         options: DiffOptions,
         mapping: &[OutlineMapping<'a>],
-    ) -> Result<Self, DiffError> {
+    ) -> Result<Self, DiffError<'a>> {
         Self::compare_inner(before, after, options, mapping)
     }
 
@@ -370,17 +503,21 @@ impl<'a> TextPatch<'a> {
     }
 
     /// 向新字符串（string）重放编辑。必须提供创建补丁时的同一旧原文对象。
-    pub fn apply(&self, source: &SourceText, byte_limit: u32) -> Result<String, DiffError> {
+    pub fn apply(
+        &self,
+        source: &SourceText,
+        byte_limit: u32,
+    ) -> Result<String, DiffError<'static>> {
         self.apply_inner(source, byte_limit)
     }
 }
 
-impl fmt::Display for DiffError {
+impl fmt::Display for DiffError<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.fmt_inner(formatter)
     }
 }
 
-impl std::error::Error for DiffError {}
+impl std::error::Error for DiffError<'_> {}
 
 include!("diff_inner.rs");
