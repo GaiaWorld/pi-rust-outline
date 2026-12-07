@@ -14,6 +14,9 @@ struct RecordScope {
 
 fn validate_archive(archive: &Archive, limits: ArchiveLimits) -> Result<(), ArchiveError> {
     check_version(archive)?;
+    if matches!(archive.kind, ArchiveKind::SyntaxPatch | ArchiveKind::OutlinePatch) {
+        return validate_snapshot_patch(archive, limits);
+    }
     let root = archive.records.first().ok_or(ArchiveError::Record(0))?;
     use RecordKind::*;
     let legal_root = match archive.kind {
@@ -23,6 +26,7 @@ fn validate_archive(archive: &Archive, limits: ArchiveLimits) -> Result<(), Arch
         ArchiveKind::Outline => matches!(root.kind, File | Directory | Module),
         ArchiveKind::SyntaxDiff | ArchiveKind::OutlineDiff => root.kind == Diff,
         ArchiveKind::CommentExtraction => root.kind == Extraction && archive.files.len() == 1,
+        ArchiveKind::SyntaxPatch | ArchiveKind::OutlinePatch => false,
     };
     if !legal_root || root.parent.is_some() {
         return Err(ArchiveError::Record(0));

@@ -1,6 +1,6 @@
 [package]
 name = "pi-rust-outline"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "解析 Rust 源码并生成具体语法树（CST）、单文件大纲（file outline）与逻辑模块树（logical module tree）"
 license = "Apache-2.0"
@@ -20,17 +20,23 @@ rustdoc-args = ["--cfg", "no_salsa_async_drops"]
 
 [features]
 # 单文件解析（single-file parsing）。
-syntax = ["dep:ra_ap_syntax", "dep:ra-ap-rustc_lexer", "dep:unicode-normalization", "dep:pulldown-cmark"]
+syntax = [
+    "dep:ra_ap_syntax", "dep:ra-ap-rustc_lexer", "dep:unicode-normalization", "dep:pulldown-cmark",
+    "dep:imara-diff", "dep:pi_result", "dep:sha2",
+]
 
 # JSON 编解码器（codec）。
 json = ["syntax", "dep:serde", "dep:serde_json"]
 
 [dependencies]
+imara-diff = { version = "0.2", default-features = false, optional = true }
+pi_result = { version = "0.2", optional = true }
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 ra-ap-rustc_lexer = { version = "0.180", optional = true }
 ra_ap_syntax = { version = "=0.0.369", optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
 serde_json = { version = "1.0", optional = true }
+sha2 = { version = "0.10", default-features = false, optional = true }
 unicode-normalization = { version = "0.1", default-features = false, optional = true }
 
 [lints.rust]

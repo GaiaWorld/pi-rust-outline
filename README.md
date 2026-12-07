@@ -25,7 +25,7 @@
 | 配置 | 可用功能 |
 | --- | --- |
 | 默认，`pi-rust-outline = "0.1"` | 文件清单（inventory）、源码输入和文件内容提交（file content submission），无运行依赖（runtime dependency） |
-| `syntax` | 单文件解析（single-file parsing）、两种视图及其关联、目录大纲（directory outline）、逻辑模块树（logical module tree）、注释提取（comment extraction）、外部库依赖（external crate dependency）查询、快照（snapshot）、分页（pagination）、跨版本比较（diff）、字符图（text diagram）及自定义编解码器（codec） |
+| `syntax` | 单文件解析（single-file parsing）、两种视图及其关联、目录大纲（directory outline）、逻辑模块树（logical module tree）、注释提取（comment extraction）、外部库依赖（external crate dependency）查询、快照（snapshot）、分页（pagination）、跨版本比较（diff）、快照补丁（snapshot patch）、字符图（text diagram）及自定义编解码器（codec） |
 | `json` | 自动开启 `syntax`，增加基于 `serde_json` 的默认 JSON 编解码器（default JSON codec） |
 
 启用 `syntax` 时，在最终应用的 `Cargo.toml` 中使用以下配置。需要默认 JSON 编解码器（default JSON codec）时，将 `features = ["syntax"]` 改为 `features = ["json"]`。两者需要相同的追踪（tracing）及同步释放（synchronous drop）配置。
@@ -656,7 +656,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 跨版本比较（diff）
 
-在 `diff::DiffInput` 中指定两端的快照（snapshot）标识和选区。用 `SyntaxDiff::compare` 比较具体语法树（CST）或词元（token），用 `OutlineDiff::compare` 比较文件、条目或实际构建中的逻辑模块。语法比较默认包含空白与注释，大纲比较默认关注声明。用 `status` 区分完整、部分和受预算（budget）限制的结果，已确认的变化仍可读取。以 `TextPatch::between` 取得可重放的 UTF-8 编辑，`apply` 要求创建补丁时的同一个旧原文对象及输出字节上限。
+在 `diff::DiffInput` 中显式指定旧、新两端的快照（snapshot）标识和选区。快照标识由调用方分配。文件标识（file ID）与修订号（revision）随原文保存在两端。每次比较独立，可从历史中任取两份选区兼容的视图。为多份文件分别维护各自的修订号，再按需要选择每份文件的比较端点。也可显式配对两份不同的文件，结果各侧保留各自的文件版本（file version）。逻辑模块树（logical module tree）的比较还会核对逻辑路径、递归范围与实际构建配置。
+
+用 `SyntaxDiff::compare` 比较具体语法树（CST）或词元（token），用 `OutlineDiff::compare` 比较文件、条目或实际构建中的逻辑模块。语法比较默认包含空白与注释，大纲比较默认关注声明。用 `status` 区分完整、部分和受预算（budget）限制的结果。部分结果仍可读取已确认的变化，待定范围和候选可从 `Change::uncertainty` 读取。[远端读取示例](#remote-diff)
+
+### 比较一个文件并在本地重放文本编辑（text edit）
+
+启用 `syntax`。用 `TextPatch::between` 从两份源码取得至多一处 UTF-8 替换。`edit()` 给出旧字节范围和替换文本，原文相同时返回 `None`。用 `apply` 传入创建补丁时的同一个旧 `SourceText` 对象及输出字节上限，得到新版 `String`。旧对象不同会得到 `DiffError::TextBase`，新版超出上限会得到 `DiffError::TextLimit`。两处离得远的修改可能落在同一替换范围。
 
 ```rust
 # #[cfg(feature = "syntax")]
@@ -696,6 +702,90 @@ fn main() {
 # #[cfg(not(feature = "syntax"))]
 # fn main() {}
 ```
+
+### 从差异（diff）定位到具体语法树（CST）和单文件大纲（file outline）
+
+启用 `syntax`。每条 `Change` 的 `before`、`after` 保存能确认的旧、新端实体。新增时从新端定位，删除时从旧端定位，待定变化的两侧都可能为空。`ChangeKind::Replaced` 可能定位到整个选区。用 `ChangeSubject::span` 和 `DiffSide::files` 确认原文件版本（file version），再在该侧的具体语法树（CST）或单文件大纲（file outline）中查找。编辑器（editor）若使用行列或 UTF-16 坐标，请从对应版本的原文换算 UTF-8 字节范围。
+
+语法元素按同侧范围和语法种类查找。大纲条目可按范围、名称及声明种类查找。找到条目后，用 `OutlineNode::syntax` 取得同源语法节点（syntax node）。该调用核验解析键（parse key）及原文对象。如下例同时定位函数体中的词元（token）与签名发生变化的声明。
+
+```rust
+# #[cfg(feature = "syntax")]
+fn main() {
+    use pi_rust_outline::{
+        diff::{ChangeField, DiffInput, DiffOptions, OutlineDiff, OutlineSelection, SyntaxDiff},
+        outline::{FileOutline, OutlineName, OutlineNodeKind},
+        source::{FileVersion, SourceText},
+        syntax::{ParsedFile, RustEdition},
+        views::syntax_walk,
+    };
+    use std::{ptr, sync::Arc};
+
+    let parse = |revision, text: &str| {
+        let version = FileVersion { file_id: 7, revision };
+        let source = SourceText::from_bytes(version, text.as_bytes().to_vec(), 1024).unwrap();
+        ParsedFile::parse(Arc::new(source), RustEdition::Rust2021)
+    };
+    let before = parse(1, "fn 左() -> u32 { 41 }\n");
+    let after = parse(2, "fn 左() -> u64 { 42 }\n");
+    let syntax = SyntaxDiff::compare(
+        DiffInput { snapshot: 10, view: before.root() },
+        DiffInput { snapshot: 20, view: after.root() },
+        DiffOptions::default(),
+    );
+    let token_change = syntax.changes().iter().find(|change| {
+        change.after.as_ref().and_then(|subject| subject.span)
+            .and_then(|span| after.source().slice(span)) == Some("42")
+    }).unwrap();
+    for (parsed, side, subject, text) in [
+        (&before, syntax.before(), token_change.before.as_ref().unwrap(), "41"),
+        (&after, syntax.after(), token_change.after.as_ref().unwrap(), "42"),
+    ] {
+        assert!(ptr::eq(side.files[0].source, parsed.source()));
+        assert_eq!(side.files[0].edition, parsed.key().edition);
+        let span = subject.span.unwrap();
+        let mut hits = syntax_walk(parsed.root()).map(|(_, element)| element).filter(|element| {
+            element.span() == Some(span) && element.kind_name() == subject.kind
+        });
+        assert!(hits.next().unwrap().is_token());
+        assert!(hits.next().is_none());
+        assert_eq!(parsed.source().slice(span), Some(text));
+    }
+
+    let old_outline = FileOutline::from_parsed(&before);
+    let new_outline = FileOutline::from_parsed(&after);
+    let outline = OutlineDiff::compare(
+        DiffInput { snapshot: 10, view: OutlineSelection::File(&old_outline) },
+        DiffInput { snapshot: 20, view: OutlineSelection::File(&new_outline) },
+        DiffOptions::default(),
+        &[],
+    ).unwrap();
+    let declaration = outline.changes().iter().find(|change| {
+        change.fields.contains(&ChangeField::Signature)
+    }).unwrap();
+    for (file, parsed, side, subject) in [
+        (&old_outline, &before, outline.before(), declaration.before.as_ref().unwrap()),
+        (&new_outline, &after, outline.after(), declaration.after.as_ref().unwrap()),
+    ] {
+        assert!(ptr::eq(side.files[0].source, file.source()));
+        assert_eq!(side.files[0].edition, file.key().edition);
+        let span = subject.span.unwrap();
+        let mut hits = file.nodes().filter(|node| {
+            node.span() == Some(span) && matches!(node.kind(), OutlineNodeKind::Function) &&
+                matches!(node.name(), OutlineName::Named { text, .. } if Some(text) == subject.name)
+        });
+        let item = hits.next().unwrap();
+        assert!(hits.next().is_none());
+        let element = item.syntax(parsed).unwrap();
+        assert_eq!(element.kind_name(), "FN");
+        assert_eq!(element.span(), Some(span));
+    }
+}
+# #[cfg(not(feature = "syntax"))]
+# fn main() {}
+```
+
+示例选用两侧都有唯一匹配的变化。遇到空位置、同一范围内的多个候选或待定的语法恢复（error recovery），界面可显示已知源码位置和候选，等能够唯一确认后再跳到节点。单文件大纲（file outline）按声明组织。函数体词元（token）的变化可定位到具体语法树（CST），需要显示所属声明时可查找包围它的最内层大纲条目。比较逻辑模块时，定义位置（`definition`）可指向另一个文件，须按其版本查找。连续显示大量变化时，可为每份实际视图一次性按范围、种类建立查找索引（index）。
 
 ## 输出字符图（text diagram）
 
@@ -808,3 +898,301 @@ fn main() {
 # #[cfg(not(feature = "json"))]
 # fn main() {}
 ```
+
+<a id="remote-diff"></a>
+
+### 在远端读取多份文件、多轮比较的差异（diff）
+
+启用 `json`。发送端持有需要比较的历史视图。每轮选定两个端点，分别捕获语法差异（syntax diff）与大纲差异（outline diff），再将编码后的字节交给远端。可以一并发送用来展示的视图快照（view snapshot），也可以复用远端已持有的版本。以下示例用两个独立的持有器（serializer）表示本地和远端，传递 `Vec<u8>` 的位置可接入实际传输。
+
+```rust
+# #[cfg(feature = "json")]
+fn main() {
+    use pi_rust_outline::{
+        diff::{DiffInput, DiffOptions, OutlineDiff, OutlineSelection, SyntaxDiff},
+        outline::FileOutline,
+        serialization::{
+            ArchiveInput, ArchiveKind, ArchiveLimits, ArchiveSpan, ArchiveValue,
+            JsonCodec, RecordKind, Serializer,
+        },
+        source::{FileVersion, SourceText},
+        syntax::{ParsedFile, RustEdition},
+    };
+    use std::{collections::BTreeMap, sync::Arc};
+
+    let sender = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    let receiver = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    let mut history = BTreeMap::new();
+    let mut remote = BTreeMap::new();
+    for (file_id, revision, snapshot, text) in [
+        (7, 1, 10, "fn value() -> u32 { 11 }\n"),
+        (8, 1, 10, "fn value() -> u32 { 21 }\n"),
+        (7, 2, 20, "fn value() -> u32 { 12 }\n"),
+        (8, 2, 20, "fn value() -> u32 { 22 }\n"),
+        (7, 3, 30, "fn value() -> u64 { 13 }\n"),
+    ] {
+        let version = FileVersion { file_id, revision };
+        let source = SourceText::from_bytes(version, text.as_bytes().to_vec(), 1024).unwrap();
+        let parsed = ParsedFile::parse(Arc::new(source), RustEdition::Rust2021);
+        let outline = FileOutline::from_parsed(&parsed);
+        let views = [
+            (ArchiveInput::Syntax(parsed.root()), ArchiveKind::Syntax),
+            (ArchiveInput::FileOutline(&outline), ArchiveKind::Outline),
+        ].map(|(input, kind)| {
+            let bytes = sender.encode(&sender.capture(input).unwrap()).unwrap();
+            receiver.decode(&bytes, Some(kind)).unwrap()
+        });
+        remote.insert((file_id, revision), views);
+        history.insert((file_id, revision), (snapshot, parsed, outline));
+    }
+
+    for (old, new) in [
+        ((7, 1), (7, 2)), // 文件 7 第一轮
+        ((8, 1), (8, 2)), // 文件 8 第一轮
+        ((7, 2), (7, 3)), // 文件 7 第二轮
+        ((7, 1), (7, 3)), // 直接比较两个历史版本
+        ((7, 3), (7, 1)), // 反向比较，旧、新端角色互换
+        ((8, 2), (8, 2)), // 比较同一份视图
+        ((7, 3), (8, 2)), // 显式比较两个文件
+    ] {
+        let (before_id, before, before_outline) = &history[&old];
+        let (after_id, after, after_outline) = &history[&new];
+        let syntax = SyntaxDiff::compare(
+            DiffInput { snapshot: *before_id, view: before.root() },
+            DiffInput { snapshot: *after_id, view: after.root() },
+            DiffOptions::default(),
+        );
+        let outline = OutlineDiff::compare(
+            DiffInput { snapshot: *before_id, view: OutlineSelection::File(before_outline) },
+            DiffInput { snapshot: *after_id, view: OutlineSelection::File(after_outline) },
+            DiffOptions::default(),
+            &[],
+        ).unwrap();
+        if old == new {
+            assert!(syntax.changes().is_empty());
+            assert!(outline.changes().is_empty());
+        }
+
+        for (view_index, (input, kind)) in [
+            (ArchiveInput::SyntaxDiff(&syntax), ArchiveKind::SyntaxDiff),
+            (ArchiveInput::OutlineDiff(&outline), ArchiveKind::OutlineDiff),
+        ].into_iter().enumerate() {
+            let bytes = sender.encode(&sender.capture(input).unwrap()).unwrap();
+            let diff = receiver.decode(&bytes, Some(kind)).unwrap();
+            for change in diff.records.iter().filter(|row| row.kind == RecordKind::Change) {
+                let fields = change.fields.iter().find_map(|field| match &field.value {
+                    ArchiveValue::Texts(fields) if field.name == "fields" => Some(fields),
+                    _ => None,
+                }).unwrap();
+                println!("{} {:?}", change.type_name, fields);
+            }
+            for subject in diff.records.iter().filter(|row| row.kind == RecordKind::Subject) {
+                let Some(span) = subject.span else { continue };
+                let side = subject.fields.iter().find_map(|field| match &field.value {
+                    ArchiveValue::Text(side) if field.name == "side" => Some(side.as_str()),
+                    _ => None,
+                }).unwrap();
+                let file = &diff.files[span.file as usize];
+                let key = (file.file_id.parse::<u64>().unwrap(), file.revision.parse::<u64>().unwrap());
+                assert_eq!(key, if side == "before" { old } else { new });
+                let view = &remote[&key][view_index];
+                // 对照同版原文、文件身份和 Rust 版本（edition），再转换文件表下标。
+                assert_eq!(view.files.as_slice(), std::slice::from_ref(file));
+                let target = ArchiveSpan { file: 0, ..span };
+                let mut hits = view.records.iter().filter(|row| {
+                    row.span == Some(target) && row.type_name == subject.type_name && row.name == subject.name
+                });
+                let row = hits.next().unwrap();
+                assert!(hits.next().is_none());
+                assert!(matches!(row.kind, RecordKind::SyntaxNode | RecordKind::SyntaxToken | RecordKind::OutlineNode));
+                assert_eq!(view.source_text(target), diff.source_text(span));
+            }
+        }
+    }
+}
+# #[cfg(not(feature = "json"))]
+# fn main() {}
+```
+
+档案（archive）的文件表和记录表下标只在该档案内有效。示例用单一历史来源中的文件标识（file ID）和修订号（revision）查找快照（snapshot），并核对完整文件表项。多个来源可能使用相同编号，请按来源分开保存，并核对原文、Rust 版本（edition）和适用的路径。完整差异档案还可以用 `Archive::source_text` 直接读取包含原文的位置。仅有位置证据时，从匹配的视图读取原文。收到不合法的档案时处理 `CodecError`。视图暂缺、候选有歧义或变化待定时，可先展示已知变化，等该侧视图可用后再定位。
+
+<a id="remote-snapshot-patch"></a>
+
+## 用补丁（patch）同步远端快照（snapshot）
+
+`Serializer::capture_syntax_update` 和 `capture_outline_update` 分别接收同一文件的两份完整具体语法树（CST）或单文件大纲（file outline）。返回的 `SnapshotUpdate` 有两项，可用同一个持有器（serializer）独立编码。
+
+- `diff` 是来自 `SyntaxDiff` 或 `OutlineDiff` 的语义差异，保留比较状态、两侧文件版本、位置和变化详情。需要查看原文或完整语法诊断（syntax diagnostic）时读取对应快照（snapshot）。
+- `patch` 由两份完整视图生成。它可以更新原文、语法诊断（syntax diagnostic）、位置和档案记录。只改函数体时，大纲差异（outline diff）可能为空，大纲补丁仍会同步这些数据。
+
+下面的示例启用 `json`。先发送完整的旧具体语法树（CST），后续一次只发紧凑差异（diff）和补丁（patch）。接收端在解码所得的档案（archive）上应用补丁，取得完整新版。
+
+```rust
+# #[cfg(feature = "json")]
+fn main() {
+    use pi_rust_outline::{
+        diff::{DiffInput, DiffOptions},
+        serialization::{
+            ArchiveInput, ArchiveKind, ArchiveLimits, ArchiveSpan, ArchiveValue,
+            JsonCodec, RecordKind, Serializer,
+        },
+        source::{FileVersion, SourceText},
+        syntax::{ParsedFile, RustEdition},
+    };
+    use std::sync::Arc;
+
+    let parse = |revision, text: &str| {
+        let version = FileVersion { file_id: 1, revision };
+        let source = SourceText::from_bytes(version, text.as_bytes().to_vec(), 1024).unwrap();
+        ParsedFile::parse(Arc::new(source), RustEdition::Rust2021)
+    };
+    let before = parse(4, "fn value() -> u8 { 7 }");
+    let after = parse(9, "fn value() -> u8 { 8 }");
+    let sender = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    let receiver = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+
+    let initial = sender.capture(ArchiveInput::Syntax(before.root())).unwrap();
+    let initial_bytes = sender.encode(&initial).unwrap();
+    let old = receiver.decode(&initial_bytes, Some(ArchiveKind::Syntax)).unwrap();
+
+    let update = sender.capture_syntax_update(
+        DiffInput { snapshot: 10, view: &before },
+        DiffInput { snapshot: 20, view: &after },
+        DiffOptions::default(),
+    ).unwrap();
+    let diff_bytes = sender.encode(&update.diff).unwrap();
+    let patch_bytes = sender.encode(&update.patch).unwrap();
+
+    let diff = receiver.decode(&diff_bytes, Some(ArchiveKind::SyntaxDiff)).unwrap();
+    let patch = receiver.decode(&patch_bytes, Some(ArchiveKind::SyntaxPatch)).unwrap();
+    assert!(diff.records.iter().any(|row| row.kind == RecordKind::Change));
+    let next = receiver.apply_patch(&old, &patch).unwrap();
+    assert_eq!(next.files[0].revision, "9");
+    assert_eq!(next, sender.capture(ArchiveInput::Syntax(after.root())).unwrap());
+
+    // 紧凑差异仅携带文件身份和位置，从新版快照定位变化的词元（token）。
+    let new_subject = diff.records.iter().find(|row| {
+        row.kind == RecordKind::Subject && row.fields.iter().any(|field| {
+            matches!(&field.value, ArchiveValue::Text(side) if field.name == "side" && side == "after")
+        })
+    }).unwrap();
+    let span = new_subject.span.unwrap();
+    let file = &diff.files[span.file as usize];
+    assert_eq!(file.file_id, next.files[0].file_id);
+    assert_eq!(file.revision, next.files[0].revision);
+    assert_eq!(file.edition, next.files[0].edition);
+    let target = ArchiveSpan { file: 0, ..span };
+    let mut hits = next.records.iter().filter(|row| {
+        row.kind == RecordKind::SyntaxToken && row.span == Some(target) &&
+            row.type_name == new_subject.type_name
+    });
+    assert!(hits.next().is_some());
+    assert!(hits.next().is_none());
+    assert_eq!(next.source_text(target), Some("8"));
+
+    // 此补丁的基准仍是修订 4。远端拿到修订 9 后可以继续读取该快照。
+    let conflict = receiver.apply_patch(&next, &patch).unwrap_err();
+    assert!(conflict.downcast_ref::<pi_rust_outline::serialization::ArchiveError>().is_some());
+    assert_eq!(next.files[0].revision, "9");
+}
+# #[cfg(not(feature = "json"))]
+# fn main() {}
+```
+
+### 两份文件、多位接收端（receiver）和多轮补丁（patch）
+
+启用 `json`。下面先向两位接收端各发送两份文件的初始视图。每轮传输同一套字节，各接收端在自己持有的基准快照（base snapshot）上应用。保留了初始版的接收端可以直接应用跨版本补丁（patch）。要从新版本回到旧版本，可以在发送端互换两次输入的角色重新生成。
+
+```rust
+# #[cfg(feature = "json")]
+fn main() {
+    use pi_rust_outline::{
+        diff::{DiffInput, DiffOptions},
+        outline::FileOutline,
+        serialization::{ArchiveInput, ArchiveKind, ArchiveLimits, JsonCodec, Serializer},
+        source::{FileVersion, SourceText},
+        syntax::{ParsedFile, RustEdition},
+    };
+    use std::{collections::BTreeMap, sync::Arc};
+
+    let sender = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    let receiver = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    let mut history = BTreeMap::new();
+    let mut replicas = [BTreeMap::new(), BTreeMap::new()];
+
+    for (file_id, revision, snapshot, text) in [
+        (7, 1, 10, "fn value() -> u32 { 11 }\n"),
+        (8, 1, 10, "fn value() -> u32 { 21 }\n"),
+        (7, 2, 20, "fn value() -> u32 { 12 }\n"),
+        (8, 3, 20, "fn value() -> u32 { 23 }\n"),
+        (7, 4, 30, "fn value() -> u64 { 14 }\n"),
+    ] {
+        let version = FileVersion { file_id, revision };
+        let source = SourceText::from_bytes(version, text.as_bytes().to_vec(), 1024).unwrap();
+        let parsed = ParsedFile::parse(Arc::new(source), RustEdition::Rust2021);
+        let outline = FileOutline::from_parsed(&parsed);
+        if snapshot == 10 {
+            let initial = [ArchiveInput::Syntax(parsed.root()), ArchiveInput::FileOutline(&outline)]
+                .map(|input| sender.encode(&sender.capture(input).unwrap()).unwrap());
+            for replica in &mut replicas {
+                replica.insert((file_id, revision), [
+                    receiver.decode(&initial[0], Some(ArchiveKind::Syntax)).unwrap(),
+                    receiver.decode(&initial[1], Some(ArchiveKind::Outline)).unwrap(),
+                ]);
+            }
+        }
+        history.insert((file_id, revision), (snapshot, parsed, outline));
+    }
+
+    for (old, new) in [
+        ((7, 1), (7, 2)),
+        ((8, 1), (8, 3)),
+        ((7, 2), (7, 4)),
+        ((7, 1), (7, 4)), // 跳过中间修订
+        ((7, 4), (7, 1)), // 向后重放
+    ] {
+        let (before_id, before, before_outline) = &history[&old];
+        let (after_id, after, after_outline) = &history[&new];
+        let syntax = sender.capture_syntax_update(
+            DiffInput { snapshot: *before_id, view: before },
+            DiffInput { snapshot: *after_id, view: after },
+            DiffOptions::default(),
+        ).unwrap();
+        let outline = sender.capture_outline_update(
+            DiffInput { snapshot: *before_id, view: before_outline },
+            DiffInput { snapshot: *after_id, view: after_outline },
+            DiffOptions::default(),
+            &[],
+        ).unwrap();
+        let wire = [syntax, outline].map(|update| {
+            (sender.encode(&update.diff).unwrap(), sender.encode(&update.patch).unwrap())
+        });
+        let expected = [ArchiveInput::Syntax(after.root()), ArchiveInput::FileOutline(after_outline)]
+            .map(|input| sender.capture(input).unwrap());
+        let kinds = [
+            (ArchiveKind::SyntaxDiff, ArchiveKind::SyntaxPatch),
+            (ArchiveKind::OutlineDiff, ArchiveKind::OutlinePatch),
+        ];
+
+        for replica in &mut replicas {
+            let base = &replica[&old];
+            let next = std::array::from_fn(|index| {
+                let (diff_kind, patch_kind) = kinds[index];
+                let diff = receiver.decode(&wire[index].0, Some(diff_kind)).unwrap();
+                assert_eq!(diff.kind, diff_kind);
+                let patch = receiver.decode(&wire[index].1, Some(patch_kind)).unwrap();
+                receiver.apply_patch(&base[index], &patch).unwrap()
+            });
+            assert_eq!(next, expected);
+            replica.insert(new, next);
+        }
+    }
+}
+# #[cfg(not(feature = "json"))]
+# fn main() {}
+```
+
+- 同一来源内为每份文件维护稳定的文件标识（file ID），每次保存不同版本时分配修订号（revision）。不同文件的比较可用于查看差异（diff），补丁（patch）的两端须为同一文件。文件版本（file version）和 Rust 版本（edition）由库核验。
+- 收到补丁（patch）时，选择远端持有的对应视图和基准修订，直接调用 `apply_patch`。由库核验类别、版本、源内容摘要和重放结果。调用失败时继续使用旧快照（snapshot），并从 `pi_result` 报告（report）读取原因。缺少正确的基准时可请求一份完整快照（snapshot），或请求一份以当前版本为基准的补丁。
+- 应用补丁（patch）返回完整的新档案（archive），可在远端继续按文件和版本定位。两种视图分别成功后，调用方可像示例那样一次替换该文件的两份视图。需要查看旧侧变化时保留旧快照（snapshot）。
+- 比较状态仍受 `DiffOptions` 影响，语法恢复（error recovery）可能留下待定范围。有限的语义差异（diff）仍可与精确重放的补丁（patch）一起使用。评估传输大小时，可分别检查 `diff_bytes.len()` 和 `patch_bytes.len()`，源码或结构大范围改变时也可发送完整快照（snapshot）。

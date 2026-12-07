@@ -24,15 +24,7 @@ fn capture_archive(
         ArchiveInput::OutlineDiff(_) => ArchiveKind::OutlineDiff,
         ArchiveInput::CommentExtraction(_) => ArchiveKind::CommentExtraction,
     };
-    let mut builder = ArchiveBuilder {
-        data: Archive {
-            version: ARCHIVE_VERSION,
-            kind,
-            files: Vec::new(),
-            records: Vec::new(),
-        },
-        budget: Budget::new(limits),
-    };
+    let mut builder = ArchiveBuilder::new(kind, limits);
     match input {
         ArchiveInput::Syntax(root) => capture_syntax(&mut builder, root)?,
         ArchiveInput::FileOutline(outline) => {
@@ -58,6 +50,7 @@ fn capture_archive(
             diff.before(),
             diff.after(),
             diff.changes(),
+            false,
         )?,
         ArchiveInput::OutlineDiff(diff) => capture_diff(
             &mut builder,
@@ -65,6 +58,7 @@ fn capture_archive(
             diff.before(),
             diff.after(),
             diff.changes(),
+            false,
         )?,
         ArchiveInput::CommentExtraction(extraction) => capture_comments(&mut builder, extraction)?,
     }
@@ -77,6 +71,18 @@ struct ArchiveBuilder {
 }
 
 impl ArchiveBuilder {
+    fn new(kind: ArchiveKind, limits: ArchiveLimits) -> Self {
+        Self {
+            data: Archive {
+                version: ARCHIVE_VERSION,
+                kind,
+                files: Vec::new(),
+                records: Vec::new(),
+            },
+            budget: Budget::new(limits),
+        }
+    }
+
     fn file(
         &mut self,
         version: FileVersion,
@@ -884,6 +890,7 @@ fn capture_side(
     builder: &mut ArchiveBuilder,
     row: u32,
     side: &DiffSide<'_>,
+    positions_only: bool,
 ) -> Result<SideFiles, ArchiveError> {
     let mut files = SideFiles {
         row,
@@ -895,6 +902,13 @@ fn capture_side(
     };
     builder.id(row, "snapshot", side.snapshot)?;
     for source in &side.files {
+        if positions_only {
+            files.span(
+                builder,
+                source.source.span(0, 0).ok_or(ArchiveError::Record(row))?,
+            )?;
+            continue;
+        }
         let file = builder.source(source.source, source.edition, source.path)?;
         files
             .files
@@ -946,6 +960,7 @@ fn capture_diff(
     before: &DiffSide<'_>,
     after: &DiffSide<'_>,
     changes: &[crate::diff::Change<'_>],
+    positions_only: bool,
 ) -> Result<(), ArchiveError> {
     use crate::diff::ChangeKind;
     let status = match status {
@@ -957,8 +972,8 @@ fn capture_diff(
     let root = builder.row(None, RecordKind::Diff, status, None, None)?;
     let before_row = builder.row(Some(root), RecordKind::Side, "before", None, None)?;
     let after_row = builder.row(Some(root), RecordKind::Side, "after", None, None)?;
-    let mut before = capture_side(builder, before_row, before)?;
-    let mut after = capture_side(builder, after_row, after)?;
+    let mut before = capture_side(builder, before_row, before, positions_only)?;
+    let mut after = capture_side(builder, after_row, after, positions_only)?;
     for change in changes {
         let kind = match change.kind {
             ChangeKind::Added => "added",

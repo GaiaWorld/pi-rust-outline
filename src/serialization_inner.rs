@@ -421,3 +421,4 @@ impl Budget {
 
 include!("serialization_capture.rs");
 include!("serialization_validation.rs");
+include!("serialization_patch.rs");

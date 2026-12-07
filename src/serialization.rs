@@ -2,7 +2,7 @@
 
 use crate::comments::{CommentExtraction, CommentIndex};
 use crate::dependencies::CrateDependencies;
-use crate::diff::{OutlineDiff, SyntaxDiff};
+use crate::diff::{DiffInput, DiffOptions, OutlineDiff, OutlineMapping, SyntaxDiff};
 use crate::directory::DirectoryOutline;
 use crate::module_tree::ModuleTree;
 use crate::outline::{FileOutline, OutlineNode};
@@ -33,6 +33,10 @@ pub enum ArchiveKind {
     OutlineDiff,
     /// 结构化注释提取（comment extraction）。
     CommentExtraction,
+    /// 完整单文件具体语法树（CST）的快照补丁（snapshot patch）。
+    SyntaxPatch,
+    /// 完整单文件大纲（file outline）的快照补丁（snapshot patch）。
+    OutlinePatch,
 }
 
 // @trace 2
@@ -353,6 +357,15 @@ pub struct Archive {
     pub records: Vec<ArchiveRecord>,
 }
 
+/// 同一文件的两份完整快照（snapshot）之间可独立传输的数据。
+#[derive(Debug)]
+pub struct SnapshotUpdate {
+    /// 用两侧文件版本和字节范围定位的紧凑差异（diff）。
+    pub diff: Archive,
+    /// 可应用于匹配旧快照的补丁（patch）。
+    pub patch: Archive,
+}
+
 // @trace 4
 /// 可由调用方实现的线程安全编解码特征（codec trait）。
 ///
@@ -422,6 +435,43 @@ impl<C: Codec> Serializer<C> {
         expected: Option<ArchiveKind>,
     ) -> Result<Archive, CodecError<C::Error>> {
         self.decode_inner(input, expected)
+    }
+
+    /// 比较同一文件的两份完整具体语法树（CST），并构造补丁（patch）。
+    ///
+    /// 两侧文件标识须相同，可以跨越中间修订。相同修订的数据须完全相等。
+    /// `options` 控制语义差异（diff）的内容和预算（budget）。补丁重建完整档案，
+    /// 包含全部原文、语法元素及诊断。"部分"或"受限"的比较状态在差异档案中保留。
+    pub fn capture_syntax_update(
+        &self,
+        before: DiffInput<&ParsedFile>,
+        after: DiffInput<&ParsedFile>,
+        options: DiffOptions,
+    ) -> pi_result::Result<SnapshotUpdate> {
+        self.capture_syntax_update_inner(before, after, options)
+    }
+
+    /// 比较同一文件的两份完整单文件大纲（file outline），并构造补丁（patch）。
+    ///
+    /// `mapping` 适用规则与 [`OutlineDiff::compare`](crate::diff::OutlineDiff::compare) 相同。
+    /// 调用方可独立传输可显示的差异（diff）和可应用的补丁。函数体编辑即使没有大纲差异，
+    /// 也会通过补丁更新原文、位置和诊断。
+    pub fn capture_outline_update<'a>(
+        &self,
+        before: DiffInput<&'a FileOutline>,
+        after: DiffInput<&'a FileOutline>,
+        options: DiffOptions,
+        mapping: &[OutlineMapping<'a>],
+    ) -> pi_result::Result<SnapshotUpdate> {
+        self.capture_outline_update_inner(before, after, options, mapping)
+    }
+
+    /// 将收到的补丁（patch）应用到匹配的旧档案（archive）。
+    ///
+    /// 自动校验类别、文件版本、Rust 版本（edition）、结构及内容摘要。
+    /// 成功时返回新版完整档案。借用输入，应用失败时可继续读取旧档案。
+    pub fn apply_patch(&self, before: &Archive, patch: &Archive) -> pi_result::Result<Archive> {
+        self.apply_patch_inner(before, patch)
     }
 }
 
