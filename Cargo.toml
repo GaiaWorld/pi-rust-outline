@@ -2,10 +2,20 @@
 name = "pi-rust-outline"
 version = "0.1.0"
 edition = "2021"
-description = "Rust 源码语法树与模块大纲库"
+description = "解析 Rust 源码，生成和比较具体语法树（CST）与模块大纲（module outline）"
 license = "Apache-2.0"
+repository = "https://github.com/GaiaWorld/pi-rust-outline"
+documentation = "https://docs.rs/pi-rust-outline"
 readme = "README.md"
+keywords = ["rust", "parser", "cst", "module-outline", "source-analysis"]
+categories = ["development-tools", "parsing"]
 include = ["/src/**", "/tests/source.rs", "/README.md", "/LICENSE"]
+
+[package.metadata.docs.rs]
+features = ["json"]
+targets = ["x86_64-unknown-linux-gnu"]
+rustc-args = ["--cfg", "no_salsa_async_drops"]
+rustdoc-args = ["--cfg", "no_salsa_async_drops"]
 
 [features]
 # 单文件解析（single-file parsing）。
