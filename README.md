@@ -9,7 +9,7 @@
 | `x86_64-unknown-linux-gnu` | Linux 原生编译和运行 |
 | `wasm32-unknown-unknown` | 交叉编译（cross-compilation），在浏览器专用工作线程（Dedicated Web Worker）运行 |
 | `x86_64-linux-android` | 交叉编译（cross-compilation），在 Android 9 API 28 虚拟设备运行 |
-| `x86_64-pc-windows-msvc` | 交叉编译（cross-compilation）和链接（linking），完整原生运行仍待验证 |
+| `x86_64-pc-windows-msvc` | 交叉编译（cross-compilation）和链接（linking），在 Windows `10.0.26300.0` 原生运行 |
 
 本库目前未声明统一的最低支持 Rust 版本（MSRV）。开启 `syntax` 或 `json` 时，固定的解析器（parser）`ra_ap_syntax 0.0.369` 要求 Rust 1.98 或更新版本。传入 `RustEdition` 可分别选择 Rust 2015、2018、2021 或 2024 的解析规则。
 
