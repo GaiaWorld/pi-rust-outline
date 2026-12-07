@@ -327,6 +327,14 @@ impl<'a> OutlineNode<'a> {
         outline_location_inner(self)
     }
 
+    /// 读取此条目在所属 [`FileOutline`] 中从零开始的索引（index）。
+    ///
+    /// 索引与 [`FileOutline::nodes`] 的遍历序号一致，适用范围为这份大纲。
+    /// 调用只复制一个整数，耗时和额外空间均为 `O(1)`，无副作用。
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
     // @trace 12
     /// 读取条目的整体源码位置（source span）。不可核验时返回 `None`。
     pub fn span(&self) -> Option<SourceSpan> {

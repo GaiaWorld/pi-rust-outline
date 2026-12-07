@@ -125,7 +125,8 @@ fn test_constructors_preserve_same_parse_and_independent_diagnostics() {
 
 // @trace 2
 /// `roots`、`nodes`、`parent`、`children` 和 `descendants` 保持同名条目的各自
-/// 位置、真实上级及源码顺序。属性（attribute）和可见性（visibility）按所属条目读取。
+/// 位置、真实上级及源码顺序。`index()` 对应同一份大纲中全量遍历的零基位置。
+/// 属性（attribute）和可见性（visibility）按所属条目读取。
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn test_traversal_retains_lexical_containers_and_original_ranges() {
     let raw = concat!(
@@ -142,6 +143,7 @@ fn test_traversal_retains_lexical_containers_and_original_ranges() {
     assert!(outline.diagnostics().is_empty());
     let roots: Vec<_> = outline.roots().collect();
     assert_eq!(roots.len(), 2);
+    assert_eq!([roots[0].index(), roots[1].index()], [0, 5]);
     assert_eq!(declared_name(&outline, &roots[0]), Some("group"));
     assert_eq!(declared_name(&outline, &roots[1]), Some("group"));
     assert!(matches!(
@@ -170,7 +172,11 @@ fn test_traversal_retains_lexical_containers_and_original_ranges() {
 
     let all: Vec<_> = outline
         .nodes()
-        .map(|node| declared_name(&outline, &node))
+        .enumerate()
+        .map(|(index, node)| {
+            assert_eq!(node.index(), index);
+            declared_name(&outline, &node)
+        })
         .collect();
     assert_eq!(
         all,

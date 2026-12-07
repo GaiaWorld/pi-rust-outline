@@ -241,6 +241,8 @@ fn main() -> Result<(), SourceInputError> {
 
 用 `roots()` 读取顶层的大纲条目（outline node），或用 `nodes()` 按源码顺序读取全部。`children()`、`descendants()` 和 `parent()` 访问词法归属。名称、显式属性（attribute）、可见性（visibility）、签名（signature）和主体（body）的源码位置（source span）可供 `outline.source().slice(span)` 读取原文。含语法错误时，可读取已经确认的大纲条目（outline node）和 `diagnostics()`。
 
+用 `node.index()` 读取条目在所属 `FileOutline` 中从零开始的索引（index）。这个值与 `outline.nodes().enumerate()` 的序号一致，适用范围为这份大纲。
+
 需要查看具体语法树（CST）中的对应节点时，调用 `node.syntax(&parsed)`。两边须有相同的解析键（parse key），并共享同一个 `SourceText` 对象。成功返回的语法元素（syntax element）借用传入的解析结果（parse result），请在取得它的线程读取。手边只有单文件大纲（file outline）时，可用 `outline.parse_syntax()` 按同一份原文和 Rust 版本（edition）显式重建，再复用返回的 `ParsedFile`。
 
 按需定位（on-demand lookup）失败会返回大纲关联错误（outline link error）。`ParseKeyMismatch` 表示文件版本（file version）或 Rust 版本（edition）不同，`SourceMismatch` 表示解析键（parse key）相同而源码文本（source text）是不同对象，`NodeUnavailable` 表示有效非空位置或确切语法节点无法确认。
@@ -267,6 +269,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let outline = FileOutline::from_parsed(&parsed);
     let module = outline.roots().next().expect("顶层模块");
 
+    assert_eq!(module.index(), 0);
     assert!(matches!(
         module.kind(),
         OutlineNodeKind::Module(ModuleForm::OutOfLine)
