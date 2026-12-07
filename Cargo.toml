@@ -8,12 +8,13 @@ repository = "https://github.com/GaiaWorld/pi-rust-outline"
 documentation = "https://docs.rs/pi-rust-outline"
 readme = "README.md"
 keywords = ["rust", "parser", "cst", "module-outline", "source-analysis"]
-categories = ["development-tools", "parsing"]
+categories = ["development-tools"]
 include = ["/src/**", "/tests/source.rs", "/README.md", "/LICENSE"]
 
 [package.metadata.docs.rs]
 features = ["json"]
 targets = ["x86_64-unknown-linux-gnu"]
+# 依赖编译与库文档生成都需要同步释放（synchronous drop）参数。
 rustc-args = ["--cfg", "no_salsa_async_drops"]
 rustdoc-args = ["--cfg", "no_salsa_async_drops"]
 
