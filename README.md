@@ -902,6 +902,92 @@ fn main() {
 # fn main() {}
 ```
 
+<a id="archive-module-paths"></a>
+
+### 按文件标识查询模块路径（module path）
+
+`Archive::module_paths_for_file` 在 `ArchiveInput::Modules` 捕获的档案（archive）上查询。调用方可直接传入语法树（syntax tree）或单文件大纲（file outline）的 `key().version.file_id`。同一档案正确编解码后，相同的文件标识会得到相同的查询结果。自定义编解码器可在 `syntax` 下使用，以下示例选用 `json`。
+
+结果依模块记录顺序返回。同一个文件可能定义多个模块实例（module instance），也可能只有一条路径或没有匹配。已选中但仍在等待源码的模块也可查询。根模块（root module）的 `segments` 为空，`["net", "codec"]` 可显示为 `crate::net::codec`。模块名沿用 `ModuleNode::name` 的规范化形式，例如源码中的 `r#type` 对应 `"type"`。生成 Rust 源码时可通过模块记录查看原声明。
+
+`file_path` 和 `segments` 中的名称都借用档案，随该档案的借用有效。`file_path` 提供虚拟根标识和相对路径，`module_record` 可在本档案的 `records` 中读取模块详情。查询错误通过 `pi_result` 返回并保留 `ArchiveError`。构建上下文（build context）或模块归属变化时，用新捕获的模块档案查询新的关系。
+
+```rust
+# #[cfg(feature = "json")]
+fn main() {
+    use pi_rust_outline::{
+        inventory::{FileInventory, InventoryEntry, VirtualPath},
+        module_tree::{BuildContext, ModuleBudget, ModuleSources, ModuleTree},
+        outline::FileOutline,
+        serialization::{ArchiveInput, ArchiveKind, ArchiveLimits, JsonCodec, Serializer},
+        source::FileVersion,
+        submission::SourceSession,
+        syntax::{ParsedFile, RustEdition},
+    };
+    use std::{num::NonZeroU32, sync::Arc};
+
+    let root = VirtualPath::new(0, "src/lib.rs").unwrap();
+    let shared = VirtualPath::new(0, "src/shared.rs").unwrap();
+    let inventory = Arc::new(FileInventory::new(
+        [(1, &root), (u64::MAX, &shared)].map(|(file_id, path)| InventoryEntry::File {
+            path: path.clone(), file_id, rust: None,
+        }),
+        [VirtualPath::new(0, "src").unwrap()],
+    ).unwrap());
+    let mut session = SourceSession::new(Arc::clone(&inventory), 1024);
+    // 两个模块（module）都使用同一个文件作为定义。
+    session.submit(
+        FileVersion { file_id: 1, revision: 0 },
+        br#"#[path = "shared.rs"] mod left; #[path = "shared.rs"] mod right;"#.to_vec(),
+    ).unwrap();
+    let source = session.submit(
+        FileVersion { file_id: u64::MAX, revision: 0 },
+        b"pub fn run() {}".to_vec(),
+    ).unwrap();
+    let edition = RustEdition::Rust2021;
+    let parsed = ParsedFile::parse(source, edition);
+    let outline = Arc::new(FileOutline::from_parsed(&parsed));
+    let sources = ModuleSources::capture(&inventory, &session, [Arc::clone(&outline)]).unwrap();
+    let tree = ModuleTree::build(&sources, BuildContext {
+        crate_instance_id: 1,
+        root: &root,
+        edition,
+        target_triple: "x86_64-unknown-linux-gnu",
+        compilation_mode: "library",
+        cfg_source: "调用方输入",
+        cfg_complete: true,
+        cfg: &[],
+        path_mappings: &[],
+    }, ModuleBudget {
+        files: 8,
+        nodes: NonZeroU32::new(32).unwrap(),
+        candidates: 16,
+    }).unwrap();
+
+    // 发送端按语法树（syntax tree）上的文件标识读取本地路径，交付模块档案字节。
+    let sender = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    let archive = sender.capture(ArchiveInput::Modules { tree: &tree, dependencies: None }).unwrap();
+    let local = archive.module_paths_for_file(parsed.key().version.file_id).unwrap();
+    let bytes = sender.encode(&archive).unwrap();
+
+    // 接收端独立解码，用单文件大纲（file outline）上的同一标识查询。
+    let receiver = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    let received = receiver.decode(&bytes, Some(ArchiveKind::Outline)).unwrap();
+    let paths = received.module_paths_for_file(outline.key().version.file_id).unwrap();
+    assert_eq!(paths, local);
+    assert_eq!(paths.len(), 2);
+    assert_eq!(paths[0].segments, ["left"]);
+    assert_eq!(paths[1].segments, ["right"]);
+    assert!(paths.iter().all(|path| path.file_path.relative == "src/shared.rs"));
+    assert_eq!(
+        received.records[paths[1].module_record as usize].name.as_deref(),
+        Some("right"),
+    );
+}
+# #[cfg(not(feature = "json"))]
+# fn main() {}
+```
+
 <a id="remote-diff"></a>
 
 ### 在远端读取多份文件、多轮比较的差异（diff）

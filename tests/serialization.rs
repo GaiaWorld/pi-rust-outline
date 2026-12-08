@@ -601,6 +601,307 @@ fn test_directory_and_logical_archives_keep_path_resolution_and_dependencies() {
     );
 }
 
+/// 同一份文件可以声明多次，且选中的路径可以只有清单（inventory）证据。
+fn module_paths_fixture(files: u32) -> Archive {
+    let path = |relative| VirtualPath::new(BIG, relative).unwrap();
+    let root = path("src/lib.rs");
+    let inventory = Arc::new(
+        FileInventory::new(
+            [
+                (0, "src/lib.rs"),
+                (u64::MAX, "src/shared.rs"),
+                (BIG, "src/waiting.rs"),
+                (3, "src/receiving.rs"),
+                (4, "src/ambiguous.rs"),
+                (5, "src/ambiguous/mod.rs"),
+            ]
+            .map(|(file_id, relative)| InventoryEntry::File {
+                path: path(relative),
+                file_id,
+                rust: None,
+            }),
+            [path("")],
+        )
+        .unwrap(),
+    );
+    let mut session = SourceSession::new(Arc::clone(&inventory), 8192);
+    let declarations = r#"
+        #[path = "shared.rs"] mod left;
+        #[path = "shared.rs"] mod right;
+        mod waiting;
+        mod receiving;
+        mod ambiguous;
+        #[cfg(inactive)] mod inline {}
+        mod r#type {}
+    "#;
+    session
+        .submit(
+            FileVersion {
+                file_id: 0,
+                revision: 1,
+            },
+            declarations.as_bytes().to_vec(),
+        )
+        .unwrap();
+    session
+        .submit(
+            FileVersion {
+                file_id: u64::MAX,
+                revision: BIG,
+            },
+            b"mod inner { pub fn run() {} }".to_vec(),
+        )
+        .unwrap();
+    session
+        .begin(
+            FileVersion {
+                file_id: 3,
+                revision: BIG,
+            },
+            Some(16),
+        )
+        .unwrap();
+    let sources = ModuleSources::capture(&inventory, &session, []).unwrap();
+    let context = BuildContext {
+        crate_instance_id: BIG,
+        edition: EDITION,
+        root: &root,
+        target_triple: "x86_64-unknown-linux-gnu",
+        compilation_mode: "library",
+        cfg_source: "fixture",
+        cfg_complete: true,
+        cfg: &[],
+        path_mappings: &[],
+    };
+    let budget = ModuleBudget {
+        files,
+        nodes: NonZeroU32::new(32).unwrap(),
+        candidates: 64,
+    };
+    let tree = ModuleTree::build(&sources, context, budget).unwrap();
+    serializer()
+        .capture(ArchiveInput::Modules {
+            tree: &tree,
+            dependencies: None,
+        })
+        .unwrap()
+}
+
+// @trace 9
+/// 查询同源视图的文件编号（file ID），验证独立解码后仍得到相同路径和模块记录（module record）。
+#[test]
+fn test_file_module_paths_preserve_aliases_after_round_trip() {
+    let archive = module_paths_fixture(8);
+    let source = source(u64::MAX, BIG, "mod inner { pub fn run() {} }");
+    let parsed = ParsedFile::parse(source, EDITION);
+    let outline = FileOutline::from_parsed(&parsed);
+    let paths = archive
+        .module_paths_for_file(parsed.key().version.file_id)
+        .unwrap();
+    let remote = round_trip(&serializer(), &archive);
+    assert_eq!(
+        paths,
+        remote
+            .module_paths_for_file(outline.key().version.file_id)
+            .unwrap()
+    );
+    let expected: &[&[&str]] = &[
+        &["left"],
+        &["left", "inner"],
+        &["right"],
+        &["right", "inner"],
+    ];
+    assert_eq!(paths.len(), expected.len());
+    let original = archive
+        .files
+        .iter()
+        .find(|file| file.file_id == u64::MAX.to_string())
+        .unwrap();
+    for (path, &segments) in paths.iter().zip(expected) {
+        assert_eq!(path.segments, segments);
+        assert_eq!(path.file_path.root_id, BIG.to_string());
+        assert_eq!(path.file_path.relative, "src/shared.rs");
+        assert!(std::ptr::eq(
+            path.file_path,
+            original.path.as_ref().unwrap()
+        ));
+        let row = &archive.records[path.module_record as usize];
+        assert_eq!(row.kind, RecordKind::Module);
+        assert_eq!(row.name.as_deref(), segments.last().copied());
+        assert!(std::ptr::eq(
+            *path.segments.last().unwrap(),
+            row.name.as_deref().unwrap()
+        ));
+    }
+    assert!(paths
+        .windows(2)
+        .all(|pair| pair[0].module_record < pair[1].module_record));
+
+    let root = archive.module_paths_for_file(0).unwrap();
+    assert_eq!(root.len(), 3);
+    assert_eq!(root[0].module_record, 0);
+    assert!(root[0].segments.is_empty());
+    assert_eq!(root[0].file_path.relative, "src/lib.rs");
+    assert_eq!(root[1].segments, ["inline"]);
+    assert_eq!(root[1].file_path, root[0].file_path);
+    assert_eq!(root[2].segments, ["type"]);
+}
+
+// @trace 10
+/// 内容待提交和解析预算耗尽时，按已选文件查询路径。仅有候选（candidate）时返回空。
+#[test]
+fn test_file_module_paths_include_selected_sources_without_definitions() {
+    let archive = module_paths_fixture(8);
+    let decoded = round_trip(&serializer(), &archive);
+    for (file_id, name, relative) in [
+        (BIG, "waiting", "src/waiting.rs"),
+        (3, "receiving", "src/receiving.rs"),
+    ] {
+        let paths = archive.module_paths_for_file(file_id).unwrap();
+        assert_eq!(paths, decoded.module_paths_for_file(file_id).unwrap());
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].segments, [name]);
+        assert_eq!(paths[0].file_path.relative, relative);
+    }
+    for file_id in [4, 5, 999] {
+        assert!(decoded.module_paths_for_file(file_id).unwrap().is_empty());
+    }
+
+    let limited = module_paths_fixture(1);
+    let decoded = round_trip(&serializer(), &limited);
+    let paths = decoded.module_paths_for_file(u64::MAX).unwrap();
+    assert_eq!(paths, limited.module_paths_for_file(u64::MAX).unwrap());
+    assert_eq!(paths.len(), 1);
+    assert_eq!(paths[0].segments, ["left"]);
+    assert_eq!(paths[0].file_path.relative, "src/shared.rs");
+    assert!(decoded
+        .files
+        .iter()
+        .any(|file| file.file_id == u64::MAX.to_string() && file.path.is_none()));
+}
+
+// @trace 11
+/// 不同视图、无效父项和矛盾的选中证据通过档案错误（archive error）明确报告。
+#[test]
+fn test_file_module_paths_reject_wrong_archives_and_inconsistent_evidence() {
+    let parsed = ParsedFile::parse(source(0, 0, "fn run() {}"), EDITION);
+    let syntax = serializer()
+        .capture(ArchiveInput::Syntax(parsed.root()))
+        .unwrap();
+    let error = syntax.module_paths_for_file(0).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<ArchiveError>(),
+        Some(&ArchiveError::Kind(ArchiveKind::Syntax))
+    );
+
+    let outline = FileOutline::from_parsed(&parsed);
+    let outline = serializer()
+        .capture(ArchiveInput::FileOutline(&outline))
+        .unwrap();
+    let error = outline.module_paths_for_file(0).unwrap_err();
+    assert_eq!(error.current_context(), &pi_result::ErrorKind::InvalidInput);
+    assert_eq!(
+        error.downcast_ref::<ArchiveError>(),
+        Some(&ArchiveError::Record(0))
+    );
+
+    let archive = module_paths_fixture(8);
+    let mut wrong_root = archive.clone();
+    let root_field = wrong_root
+        .records
+        .iter_mut()
+        .find(|row| row.kind == RecordKind::Build)
+        .unwrap()
+        .fields
+        .iter_mut()
+        .find(|field| field.name == "root")
+        .unwrap();
+    let ArchiveValue::Path(root_path) = &mut root_field.value else {
+        panic!("构建上下文（build context）根路径应为虚拟路径（virtual path）");
+    };
+    root_path.relative = "src/another.rs".into();
+    let wrong_root = round_trip(&serializer(), &wrong_root);
+    let error = wrong_root.module_paths_for_file(0).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<ArchiveError>(),
+        Some(&ArchiveError::Record(0))
+    );
+
+    // 档案（archive）的公开记录可直接组装。逻辑模块树的构建记录须直接归根。
+    let mut wrong_build_parent = archive.clone();
+    let candidate = wrong_build_parent
+        .records
+        .iter()
+        .position(|row| row.kind == RecordKind::ModuleCandidate && row.parent == Some(0))
+        .unwrap();
+    let build = wrong_build_parent
+        .records
+        .iter()
+        .position(|row| row.kind == RecordKind::Build)
+        .unwrap();
+    wrong_build_parent.records[candidate].kind = RecordKind::Side;
+    wrong_build_parent.records[build].parent = Some(candidate as u32);
+    let error = wrong_build_parent.module_paths_for_file(0).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<ArchiveError>(),
+        Some(&ArchiveError::Record(build as u32))
+    );
+
+    let mut wrong_version = archive.clone();
+    wrong_version.version += 1;
+    let error = wrong_version.module_paths_for_file(0).unwrap_err();
+    assert_eq!(error.current_context(), &pi_result::ErrorKind::Unsupported);
+    assert_eq!(
+        error.downcast_ref::<ArchiveError>(),
+        Some(&ArchiveError::Version(wrong_version.version))
+    );
+
+    let mut wrong_parent = archive.clone();
+    let left = archive.module_paths_for_file(u64::MAX).unwrap()[0].module_record;
+    wrong_parent.records[left as usize].parent = Some(left);
+    let error = wrong_parent.module_paths_for_file(u64::MAX).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<ArchiveError>(),
+        Some(&ArchiveError::Record(left))
+    );
+
+    let mut wrong_file = archive.clone();
+    let file = wrong_file.records[left as usize]
+        .fields
+        .iter_mut()
+        .find(|field| field.name == "file")
+        .unwrap();
+    file.value = ArchiveValue::File(u32::MAX);
+    let error = wrong_file.module_paths_for_file(u64::MAX).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<ArchiveError>(),
+        Some(&ArchiveError::Record(left))
+    );
+
+    let mut wrong_candidate = archive.clone();
+    let receiving = archive.module_paths_for_file(3).unwrap()[0].module_record;
+    let candidate = wrong_candidate
+        .records
+        .iter_mut()
+        .find(|row| {
+            row.kind == RecordKind::ModuleCandidate
+                && row.parent == Some(receiving)
+                && row.fields.iter().any(|field| field.name == "file_id")
+        })
+        .unwrap();
+    candidate
+        .fields
+        .iter_mut()
+        .find(|field| field.name == "file_id")
+        .unwrap()
+        .value = ArchiveValue::Id("4".into());
+    let error = wrong_candidate.module_paths_for_file(3).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<ArchiveError>(),
+        Some(&ArchiveError::Record(receiving))
+    );
+}
+
 // @trace 5
 /// 在调用前和返回后核对坏输入、结构和字节限额。编解码器忽略错误也不能交付部分编码。
 #[test]

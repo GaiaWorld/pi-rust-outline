@@ -73,6 +73,20 @@ impl Archive {
         text.get(span.start as usize..span.end as usize)
     }
 
+    fn module_paths_for_file_inner(&self, file_id: u64) -> pi_result::Result<Vec<ArchiveModulePath<'_>>> {
+        read_module_paths(self, file_id).map_err(|error| {
+            let kind = match error {
+                ArchiveError::Version(_) => pi_result::ErrorKind::Unsupported,
+                ArchiveError::Limit(_) => pi_result::ErrorKind::ResourceExhausted,
+                _ => pi_result::ErrorKind::InvalidInput,
+            };
+            pi_result::Report::new(error)
+                .attach(pi_result::Stage("module_paths_for_file"))
+                .attach("模块路径查询需要由 ArchiveInput::Modules 捕获的档案")
+                .change_context(kind)
+        })
+    }
+
     fn bind_syntax_inner<'a>(
         &'a self,
         file: u32,
@@ -102,6 +116,207 @@ impl Archive {
             index,
         })
     }
+}
+
+// 档案成员可由调用方组装。仅核对查询相关记录，原文字节和其它视图记录由编解码入口校验。
+// 见 tests/serialization.rs #9、#10、#11。
+fn read_module_paths(
+    archive: &Archive,
+    requested: u64,
+) -> Result<Vec<ArchiveModulePath<'_>>, ArchiveError> {
+    check_version(archive)?;
+    if archive.kind != ArchiveKind::Outline {
+        return Err(ArchiveError::Kind(archive.kind));
+    }
+    if archive
+        .records
+        .first()
+        .is_none_or(|row| row.kind != RecordKind::Module)
+    {
+        return Err(ArchiveError::Record(0));
+    }
+    u32::try_from(archive.records.len()).map_err(|_| ArchiveError::Limit(ArchiveLimit::Entries))?;
+
+    let mut matched = Vec::new();
+    let mut pending = BTreeMap::new();
+    let mut build_root = None;
+    for (index, row) in archive.records.iter().enumerate() {
+        use RecordKind::{Build, Module, ModuleCandidate};
+        if !matches!(row.kind, Module | ModuleCandidate | Build) {
+            continue;
+        }
+        let id = index as u32;
+        let error = ArchiveError::Record(id);
+        let parent = match row.parent {
+            Some(parent) if parent < id => archive.records.get(parent as usize),
+            None if id == 0 => None,
+            _ => return Err(error),
+        };
+        if !legal_parent(archive.kind, id, row, parent) {
+            return Err(error);
+        }
+        match row.kind {
+            Module => {
+                if let Some((file, path)) = module_path_evidence(archive, row, error)? {
+                    match path {
+                        Some(path) if file == Some(requested) => matched.push((id, path)),
+                        // 内容状态证明文件已选中。此处只暂存缺少原文表项路径的模块。
+                        None => {
+                            // 首项是已有的文件标识，后项保存候选核对后的标识和路径。
+                            pending.insert(id, (file, None));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ModuleCandidate => {
+                let module = row.parent.ok_or(error)?;
+                if let Some((known, selection)) = pending.get_mut(&module) {
+                    if let Some((file, path)) = module_candidate_file(archive, row, error)? {
+                        if known.is_some_and(|known| known != file)
+                            || selection.replace((file, path)).is_some()
+                        {
+                            return Err(ArchiveError::Record(module));
+                        }
+                    }
+                }
+            }
+            Build => {
+                let Some(ArchiveValue::Path(root)) = module_query_field(row, "root", error)? else {
+                    return Err(error);
+                };
+                if row.parent != Some(0) || build_root.replace(root).is_some() {
+                    return Err(error);
+                }
+            }
+            _ => {}
+        }
+    }
+    let build_root = build_root.ok_or(ArchiveError::Record(0))?;
+
+    if !pending.is_empty() {
+        for (module, (_, selection)) in pending {
+            let (file, path) = selection.ok_or(ArchiveError::Record(module))?;
+            if file == requested {
+                matched.push((module, path));
+            }
+        }
+        matched.sort_unstable_by_key(|(id, _)| *id);
+    }
+    // 根模块的文件路径与构建上下文（build context）中的根是同一条虚拟路径。
+    if matched.first().is_some_and(|&(id, path)| id == 0 && path != build_root) {
+        return Err(ArchiveError::Record(0));
+    }
+    collect_module_paths(archive, matched)
+}
+
+fn module_path_evidence<'a>(
+    archive: &'a Archive,
+    row: &ArchiveRecord,
+    error: ArchiveError,
+) -> Result<Option<(Option<u64>, Option<&'a ArchivePath>)>, ArchiveError> {
+    let original = match module_query_field(row, "file", error)? {
+        Some(ArchiveValue::File(index)) => {
+            let file = archive.files.get(*index as usize).ok_or(error)?;
+            let id = decimal(&file.file_id).ok_or(ArchiveError::File(*index))?;
+            Some((id, file.path.as_ref()))
+        }
+        None => None,
+        _ => return Err(error),
+    };
+    let latest_file = match module_query_field(row, "latest_file", error)? {
+        Some(ArchiveValue::Id(id)) => Some(decimal(id).ok_or(error)?),
+        None => None,
+        _ => return Err(error),
+    };
+    let content = match module_query_field(row, "content", error)? {
+        Some(ArchiveValue::Text(_)) => true,
+        None => false,
+        _ => return Err(error),
+    };
+    module_query_field(row, "path", error)?;
+    validate_payload(archive, row, error)?;
+    Ok(match original {
+        Some((file, path)) => Some((Some(file), path)),
+        None if content => Some((latest_file, None)),
+        None => None,
+    })
+}
+
+fn module_candidate_file<'a>(
+    archive: &Archive,
+    row: &'a ArchiveRecord,
+    error: ArchiveError,
+) -> Result<Option<(u64, &'a ArchivePath)>, ArchiveError> {
+    validate_payload(archive, row, error)?;
+    match module_query_field(row, "lookup", error)? {
+        Some(ArchiveValue::Text(lookup)) if lookup == "Listed" => {
+            let Some(ArchiveValue::Id(file)) = module_query_field(row, "file_id", error)? else {
+                return Err(error);
+            };
+            let Some(ArchiveValue::Path(path)) = module_query_field(row, "path", error)? else {
+                return Err(error);
+            };
+            Ok(Some((decimal(file).ok_or(error)?, path)))
+        }
+        Some(ArchiveValue::Text(_)) | None => Ok(None),
+        _ => Err(error),
+    }
+}
+
+fn module_query_field<'a>(
+    row: &'a ArchiveRecord,
+    name: &str,
+    error: ArchiveError,
+) -> Result<Option<&'a ArchiveValue>, ArchiveError> {
+    let mut fields = row.fields.iter().filter(|field| field.name == name);
+    let value = fields.next().map(|field| &field.value);
+    if fields.next().is_some() {
+        return Err(error);
+    }
+    Ok(value)
+}
+
+fn collect_module_paths<'a>(
+    archive: &'a Archive,
+    matched: Vec<(u32, &'a ArchivePath)>,
+) -> Result<Vec<ArchiveModulePath<'a>>, ArchiveError> {
+    let mut paths = Vec::new();
+    if let Some(&(record, path)) = matched.first() {
+        let root = decimal(&path.root_id).ok_or(ArchiveError::Record(record))?;
+        if path.relative.is_empty() || VirtualPath::new(root, &path.relative).is_err() {
+            return Err(ArchiveError::Record(record));
+        }
+        // 一个文件标识在同一逻辑模块树（logical module tree）中只有一条虚拟路径。
+        if let Some(&(record, _)) = matched.iter().find(|(_, other)| *other != path) {
+            return Err(ArchiveError::Record(record));
+        }
+    }
+    for (module_record, file_path) in matched {
+        let mut segments = Vec::new();
+        let mut current = module_record;
+        while current != 0 {
+            let row = &archive.records[current as usize];
+            // 恢复条目可能缺少模块名。只有名称链完整时才交付路径。
+            let Some(name) = row.name.as_deref() else {
+                break;
+            };
+            if name.is_empty() {
+                return Err(ArchiveError::Record(current));
+            }
+            segments.push(name);
+            current = row.parent.ok_or(ArchiveError::Record(current))?;
+        }
+        if current == 0 {
+            segments.reverse();
+            paths.push(ArchiveModulePath {
+                module_record,
+                file_path,
+                segments,
+            });
+        }
+    }
+    Ok(paths)
 }
 
 fn check_binding(

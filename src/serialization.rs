@@ -357,6 +357,19 @@ pub struct Archive {
     pub records: Vec<ArchiveRecord>,
 }
 
+// @trace 7
+/// 一个模块实例（module instance）在逻辑模块树（logical module tree）档案中的路径。
+#[derive(Debug, Eq, PartialEq)]
+pub struct ArchiveModulePath<'a> {
+    /// 本档案 `records` 中从零开始的下标（index）。
+    pub module_record: u32,
+    /// 定义所在文件的虚拟路径（virtual path），借用本档案。
+    pub file_path: &'a ArchivePath,
+    /// 从根向下排列的模块名，借用本档案。形式同 [`ModuleNode::name`](crate::module_tree::ModuleNode::name)。
+    /// 根模块使用空列表。
+    pub segments: Vec<&'a str>,
+}
+
 /// 同一文件的两份完整快照（snapshot）之间可独立传输的数据。
 #[derive(Debug)]
 pub struct SnapshotUpdate {
@@ -489,6 +502,33 @@ impl Archive {
     /// 从指定文件表位置借用合法的 UTF-8 半开区间。只有位置证据时返回空。
     pub fn source_text(&self, span: ArchiveSpan) -> Option<&str> {
         self.source_text_inner(span)
+    }
+
+    // @trace 8
+    /// 在 `ArchiveInput::Modules` 生成的档案中按文件标识查询模块路径（module path）。
+    ///
+    /// `file_id` 是 [`FileVersion::file_id`](crate::source::FileVersion::file_id)。结果按模块记录
+    /// 顺序，包含根、具有名称路径的内联模块及已选中文件的外置模块。已选中的文件可以仍在
+    /// 等待内容。当前档案无匹配时返回空列表。格式、视图或查询所需的证据有误时返回
+    /// `pi_result` 错误，保留原始 [`ArchiveError`]。
+    ///
+    /// 在调用线程同步运行，纯读档案。结果分配列表，借用档案中的路径和名称。
+    /// 扫描 `R` 条记录，查找 `P` 个需要候选的已选模块，排序至多 `K` 个命中，并读出
+    /// `D` 段模块名。结构处理用时为 `O(R log(P+2) + K log(K+1) + D)`，另计字段
+    /// 及路径字节的检查。临时空间与结果合计 `O(P + K + D + L)`，`L` 是文件路径
+    /// 核验使用的相对路径字节数。调用可重复，无解析、回调（callback）、锁（lock）或 I/O。
+    ///
+    /// ```
+    /// use pi_rust_outline::serialization::Archive;
+    ///
+    /// fn paths(archive: &Archive, file_id: u64) -> pi_result::Result<Vec<String>> {
+    ///     Ok(archive.module_paths_for_file(file_id)?.into_iter().map(|path| {
+    ///         std::iter::once("crate").chain(path.segments).collect::<Vec<_>>().join("::")
+    ///     }).collect())
+    /// }
+    /// ```
+    pub fn module_paths_for_file(&self, file_id: u64) -> pi_result::Result<Vec<ArchiveModulePath<'_>>> {
+        self.module_paths_for_file_inner(file_id)
     }
 
     /// 核对注释档案（comment archive）的文件身份、Rust 版本和完整原文字节。
