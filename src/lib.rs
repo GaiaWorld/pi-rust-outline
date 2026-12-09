@@ -1,6 +1,8 @@
 #![doc = include_str!("../README.md")]
 #![doc(html_no_source)]
 
+#[cfg(feature = "cargo")]
+pub mod cargo;
 #[cfg(feature = "syntax")]
 pub mod comments;
 #[cfg(feature = "syntax")]

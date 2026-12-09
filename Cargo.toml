@@ -12,13 +12,16 @@ categories = ["development-tools"]
 include = ["/src/**", "/tests/source.rs", "/README.md", "/LICENSE"]
 
 [package.metadata.docs.rs]
-features = ["json"]
+features = ["json", "cargo"]
 targets = ["x86_64-unknown-linux-gnu"]
 # 依赖编译与库文档生成都需要同步释放（synchronous drop）参数。
 rustc-args = ["--cfg", "no_salsa_async_drops"]
 rustdoc-args = ["--cfg", "no_salsa_async_drops"]
 
 [features]
+# Cargo 清单（Cargo manifest）的目录角色识别。
+cargo = ["dep:pi_result", "dep:toml"]
+
 # 单文件解析（single-file parsing）。
 syntax = [
     "dep:ra_ap_syntax", "dep:ra-ap-rustc_lexer", "dep:unicode-normalization", "dep:pulldown-cmark",
@@ -37,6 +40,7 @@ ra_ap_syntax = { version = "=0.0.369", optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
 serde_json = { version = "1.0", optional = true }
 sha2 = { version = "0.10", default-features = false, optional = true }
+toml = { version = "1.2", default-features = false, features = ["std", "parse"], optional = true }
 unicode-normalization = { version = "0.1", default-features = false, optional = true }
 
 [lints.rust]

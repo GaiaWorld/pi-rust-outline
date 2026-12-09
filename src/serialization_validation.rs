@@ -1,5 +1,5 @@
 fn check_version(archive: &Archive) -> Result<(), ArchiveError> {
-    if archive.version == ARCHIVE_VERSION {
+    if archive.version == archive.kind.format_version() {
         Ok(())
     } else {
         Err(ArchiveError::Version(archive.version))
@@ -14,6 +14,9 @@ struct RecordScope {
 
 fn validate_archive(archive: &Archive, limits: ArchiveLimits) -> Result<(), ArchiveError> {
     check_version(archive)?;
+    if matches!(archive.kind, ArchiveKind::ModuleSnapshot | ArchiveKind::ModuleDiff | ArchiveKind::ModulePatch) {
+        return validate_module_archive(archive, limits);
+    }
     if matches!(archive.kind, ArchiveKind::SyntaxPatch | ArchiveKind::OutlinePatch) {
         return validate_snapshot_patch(archive, limits);
     }
@@ -26,7 +29,8 @@ fn validate_archive(archive: &Archive, limits: ArchiveLimits) -> Result<(), Arch
         ArchiveKind::Outline => matches!(root.kind, File | Directory | Module),
         ArchiveKind::SyntaxDiff | ArchiveKind::OutlineDiff => root.kind == Diff,
         ArchiveKind::CommentExtraction => root.kind == Extraction && archive.files.len() == 1,
-        ArchiveKind::SyntaxPatch | ArchiveKind::OutlinePatch => false,
+        ArchiveKind::SyntaxPatch | ArchiveKind::OutlinePatch | ArchiveKind::ModuleSnapshot
+        | ArchiveKind::ModuleDiff | ArchiveKind::ModulePatch => false,
     };
     if !legal_root || root.parent.is_some() {
         return Err(ArchiveError::Record(0));

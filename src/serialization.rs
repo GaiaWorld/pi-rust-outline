@@ -4,6 +4,7 @@ use crate::comments::{CommentExtraction, CommentIndex};
 use crate::dependencies::CrateDependencies;
 use crate::diff::{DiffInput, DiffOptions, OutlineDiff, OutlineMapping, SyntaxDiff};
 use crate::directory::DirectoryOutline;
+use crate::inventory::FileInventory;
 use crate::module_tree::ModuleTree;
 use crate::outline::{FileOutline, OutlineNode};
 use crate::syntax::{ParsedFile, RustEdition, SyntaxElement};
@@ -11,8 +12,10 @@ use std::sync::Arc;
 use std::{fmt, io};
 
 // @trace 1
-/// 当前便携档案（archive）的格式版本。
+/// 文件、目录和逻辑模块大纲等既有档案（archive）使用的格式版本。
 pub const ARCHIVE_VERSION: u32 = 1;
+
+const MODULE_ARCHIVE_VERSION: u32 = 2;
 
 /// 本库接受的档案类别（archive kind）。
 #[cfg_attr(
@@ -37,6 +40,21 @@ pub enum ArchiveKind {
     SyntaxPatch,
     /// 完整单文件大纲（file outline）的快照补丁（snapshot patch）。
     OutlinePatch,
+    /// 同一 crate 或工作区（workspace）在一个版本的目录及 Rust 文件结构。
+    ModuleSnapshot,
+    /// 两份模块树快照（snapshot）的结构差异及可选文件提示。
+    ModuleDiff,
+    /// 模块树快照（snapshot）的结构补丁（patch）。
+    ModulePatch,
+}
+
+impl ArchiveKind {
+    fn format_version(self) -> u32 {
+        match self {
+            Self::ModuleSnapshot | Self::ModuleDiff | Self::ModulePatch => MODULE_ARCHIVE_VERSION,
+            _ => ARCHIVE_VERSION,
+        }
+    }
 }
 
 // @trace 2
@@ -370,10 +388,20 @@ pub struct ArchiveModulePath<'a> {
     pub segments: Vec<&'a str>,
 }
 
-/// 同一文件的两份完整快照（snapshot）之间可独立传输的数据。
+// @trace 9
+/// 模块树快照（snapshot）的范围。标识由宿主（host）分配，同一范围的各版本共用。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModuleScope {
+    /// 单个编译单元（crate）的稳定标识。
+    Crate(u64),
+    /// 工作区（workspace）的稳定标识。
+    Workspace(u64),
+}
+
+/// 同一文件或同一模块树的两份快照（snapshot）之间可独立传输的数据。
 #[derive(Debug)]
 pub struct SnapshotUpdate {
-    /// 用两侧文件版本和字节范围定位的紧凑差异（diff）。
+    /// 单文件比较保留两侧版本和位置。模块树比较保留目录、文件标识及路径的变化。
     pub diff: Archive,
     /// 可应用于匹配旧快照的补丁（patch）。
     pub patch: Archive,
@@ -418,6 +446,11 @@ pub struct JsonCodec;
 // 从实际选择取得原文和记录。档案在输入输出两端都检查版本、层级、范围和资源。
 // 注释归属先核对整份原文及 Rust 版本，再以实际注释及其归属确认档案（archive）的定位证据。
 // 编解码借用一个共享对象，同步执行，输出写入器按本次预算接受字节。
+// 模块树快照（snapshot）由已登记的目录和 Rust 文件构成。路径按数字根标识及原相对字节
+// 排序，虚拟根挂在档案根下，其余节点的父下标指向直接上级目录。文件标识唯一。差异（diff）逐路径核对，把节点变化写成
+// 先子后父的删除与先父后子的新增。修改时间提示只约束两端相同路径上的同一个文件。
+// 模块树补丁（patch）校验范围、版本与基础摘要，合并后的输出重建父下标并检查目标摘要。
+// 捕获、比较与重放在调用线程完成，每次操作独立检查预算。失败时输入仍可重复读取。
 
 impl<C: Codec> Serializer<C> {
     // @trace 5
@@ -479,12 +512,45 @@ impl<C: Codec> Serializer<C> {
         self.capture_outline_update_inner(before, after, options, mapping)
     }
 
+    // @trace 10
+    /// 将清单中的目录和 Rust 文件捕获为一份模块树快照（snapshot）。
+    ///
+    /// `input.snapshot` 为宿主在 `scope` 内分配的版本标识。文件保留清单中的文件标识和路径。
+    /// 用于反映实际文件系统时，请提供同一观察范围内成功列齐的清单。操作同步运行并检查档案预算。
+    pub fn capture_module_snapshot(
+        &self,
+        scope: ModuleScope,
+        input: DiffInput<&FileInventory>,
+    ) -> pi_result::Result<Archive> {
+        self.capture_module_snapshot_inner(scope, input)
+    }
+
+    // @trace 11
+    /// 对比同一范围的两份模块树快照（snapshot），产生可独立传输的差异（diff）和补丁（patch）。
+    ///
+    /// 版本可向前、向后或跨越中间快照。相同版本必须具有相同结构。节点变化以删除或新增表达。
+    /// `files_with_changed_mtime` 在比较同一版本时须为空。其余情况下，其中的标识须在两侧
+    /// 指向相同路径上的同一个文件。
+    /// 这些标识只在差异中提示文件内容可能变化。操作同步运行，借用两端并检查预算。
+    pub fn capture_module_update(
+        &self,
+        before: &Archive,
+        after: &Archive,
+        files_with_changed_mtime: &[u64],
+    ) -> pi_result::Result<SnapshotUpdate> {
+        self.capture_module_update_inner(before, after, files_with_changed_mtime)
+    }
+
     /// 将收到的补丁（patch）应用到匹配的旧档案（archive）。
     ///
-    /// 自动校验类别、文件版本、Rust 版本（edition）、结构及内容摘要。
+    /// 单文件补丁核对文件版本、Rust 版本（edition）、结构及内容摘要。模块树补丁核对
+    /// 范围、基础快照版本、目录及文件结构的摘要。
     /// 成功时返回新版完整档案。借用输入，应用失败时可继续读取旧档案。
     pub fn apply_patch(&self, before: &Archive, patch: &Archive) -> pi_result::Result<Archive> {
-        self.apply_patch_inner(before, patch)
+        match patch.kind {
+            ArchiveKind::ModulePatch => self.apply_module_patch_inner(before, patch),
+            _ => self.apply_patch_inner(before, patch),
+        }
     }
 }
 

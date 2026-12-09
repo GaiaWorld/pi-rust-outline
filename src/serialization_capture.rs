@@ -74,7 +74,7 @@ impl ArchiveBuilder {
     fn new(kind: ArchiveKind, limits: ArchiveLimits) -> Self {
         Self {
             data: Archive {
-                version: ARCHIVE_VERSION,
+                version: kind.format_version(),
                 kind,
                 files: Vec::new(),
                 records: Vec::new(),
