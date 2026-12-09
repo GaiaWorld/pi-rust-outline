@@ -184,12 +184,16 @@ impl ArchiveBuilder {
     }
 
     fn path(&mut self, path: &VirtualPath) -> Result<ArchivePath, ArchiveError> {
-        let root_id = path.root_id().to_string();
+        self.path_parts(path.root_id(), path.relative())
+    }
+
+    fn path_parts(&mut self, root_id: u64, relative: &str) -> Result<ArchivePath, ArchiveError> {
+        let root_id = root_id.to_string();
         self.budget.text(&root_id)?;
-        self.budget.text(path.relative())?;
+        self.budget.text(relative)?;
         Ok(ArchivePath {
             root_id,
-            relative: path.relative().to_owned(),
+            relative: relative.to_owned(),
         })
     }
 

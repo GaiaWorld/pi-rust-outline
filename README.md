@@ -1,6 +1,6 @@
 # pi-rust-outline
 
-本库读取 Rust 源码，生成和比较具体语法树（CST）与模块大纲（module outline）。适合编辑器（editor）、源码浏览器（source browser）及文档工具（documentation tool）按原始位置展示语法、声明和注释（comment）。输入文件的内容、目录清单和构建配置由调用方提供。读取文件、解析 Cargo 清单、宏展开（macro expansion）和名称解析（name resolution）由调用方或其工具负责。
+本库读取 Rust 源码，生成和比较具体语法树（CST）与模块大纲（module outline）。适合编辑器（editor）、源码浏览器（source browser）及文档工具（documentation tool）按原始位置展示语法、声明和注释（comment）。输入文件的内容、目录清单和构建配置由调用方提供。crate 和工作区（workspace）的目录及 Rust 文件结构可生成快照（snapshot）、差异（diff）和远端补丁（patch）。调用方负责读取文件、取得 Cargo 构建信息、收集宏展开（macro expansion）或名称解析（name resolution）结果。
 
 本库使用 Rust 2021。已验证的工具链（toolchain）为 `rustc 1.99.0-nightly (eff8269f7)`。验证范围包括默认、`syntax` 和 `json` 的调试配置，以及 `json` 的发布配置。
 
@@ -25,7 +25,8 @@
 | 配置 | 可用功能 |
 | --- | --- |
 | 默认，`pi-rust-outline = "0.1"` | 文件清单（inventory）、源码输入和文件内容提交（file content submission），无运行依赖（runtime dependency） |
-| `syntax` | 单文件解析（single-file parsing）、两种视图及其关联、目录大纲（directory outline）、逻辑模块树（logical module tree）、注释提取（comment extraction）、外部库依赖（external crate dependency）查询、快照（snapshot）、分页（pagination）、跨版本比较（diff）、快照补丁（snapshot patch）、字符图（text diagram）及自定义编解码器（codec） |
+| `cargo` | 从 Cargo 清单（Cargo manifest）字节识别目录角色，可独立启用 |
+| `syntax` | 单文件解析（single-file parsing）、两种视图及其关联、目录大纲（directory outline）、逻辑模块树（logical module tree）、注释提取（comment extraction）、外部库依赖（external crate dependency）查询、快照（snapshot）、分页（pagination）、跨版本比较（diff）、单文件和模块树快照补丁（snapshot patch）、字符图（text diagram）及自定义编解码器（codec） |
 | `json` | 自动开启 `syntax`，增加基于 `serde_json` 的默认 JSON 编解码器（default JSON codec） |
 
 启用 `syntax` 时，在最终应用的 `Cargo.toml` 中使用以下配置。需要默认 JSON 编解码器（default JSON codec）时，将 `features = ["syntax"]` 改为 `features = ["json"]`。两者需要相同的追踪（tracing）及同步释放（synchronous drop）配置。
@@ -1285,3 +1286,219 @@ fn main() {
 - 收到补丁（patch）时，选择远端持有的对应视图和基准修订，直接调用 `apply_patch`。由库核验类别、版本、源内容摘要和重放结果。调用失败时继续使用旧快照（snapshot），并从 `pi_result` 报告（report）读取原因。缺少正确的基准时可请求一份完整快照（snapshot），或请求一份以当前版本为基准的补丁。
 - 应用补丁（patch）返回完整的新档案（archive），可在远端继续按文件和版本定位。两种视图分别成功后，调用方可像示例那样一次替换该文件的两份视图。需要查看旧侧变化时保留旧快照（snapshot）。
 - 比较状态仍受 `DiffOptions` 影响，语法恢复（error recovery）可能留下待定范围。有限的语义差异（diff）仍可与精确重放的补丁（patch）一起使用。评估传输大小时，可分别检查 `diff_bytes.len()` 和 `patch_bytes.len()`，源码或结构大范围改变时也可发送完整快照（snapshot）。
+
+## 判断目录声明的软件包（package）或工作区（workspace）
+
+启用 `cargo` 后，把当前目录的 `Cargo.toml` 字节交给 `classify_cargo_directory`。普通应用可用 `std::fs::read(directory.join("Cargo.toml"))` 读取，浏览器宿主（host）可直接交付字节。宿主确认清单文件缺失时传入 `None`。读取权限或 I/O 错误由宿主处理。UTF-8、TOML 语法或顶层角色声明出错时，库返回 `pi_result` 错误，保留可用的解析位置。完整清单和工作区（workspace）成员关系由 Cargo 验证。
+
+```rust
+# #[cfg(feature = "cargo")]
+fn main() {
+    use pi_rust_outline::cargo::{classify_cargo_directory, CargoDirectoryKind};
+
+    let package = b"[package]\nname = 'decoder'\nworkspace = '../..'";
+    let workspace = b"[workspace]\nmembers = ['crates/*']";
+    let both = b"[workspace]\nmembers = ['codec']\n[package]\nname = 'cli'";
+    for (manifest, expected) in [
+        (package.as_slice(), CargoDirectoryKind::Package),
+        (workspace.as_slice(), CargoDirectoryKind::Workspace),
+        (both.as_slice(), CargoDirectoryKind::PackageAndWorkspace),
+    ] {
+        assert_eq!(classify_cargo_directory(Some(manifest)).unwrap(), expected);
+    }
+    assert_eq!(classify_cargo_directory(None).unwrap(), CargoDirectoryKind::NoManifest);
+    assert!(classify_cargo_directory(Some(b"workspace = 1")).is_err());
+}
+# #[cfg(not(feature = "cargo"))]
+# fn main() {}
+```
+
+一个软件包目录可以声明多个编译目标（target）。`Package` 表示该目录声明软件包，也可出现在另一个工作区内。`Workspace` 表示虚拟工作区根目录。`PackageAndWorkspace` 表示根目录同时声明一个软件包。需要解析实际成员及目标入口时，宿主可运行 `cargo metadata --no-deps --format-version 1`，使用 `workspace_members` 和 `packages[].targets` 选定范围。
+
+## 同步 crate 或工作区的模块树结构
+
+`Serializer::capture_module_snapshot(scope, DiffInput { snapshot, view })` 从 `&FileInventory` 捕获已登记的目录和 Rust 文件（含显式标记为 Rust 的文件）。`ModuleScope::Crate(id)` 和 `ModuleScope::Workspace(id)` 区分比较范围。每次采集沿用范围标识和虚拟根标识，给每个结构版本分配快照标识。只要目录清单已齐，源码暂未读取的文件和已登记的空目录也可出现在结构快照中。
+
+从实际文件系统采集时，宿主先确定要包含的根和成员目录，再遍历其目录和文件，将路径映射为 `VirtualPath`。调用方按项目需要处理生成目录、忽略规则和符号链接（symbolic link）。只有两次成功采集都覆盖同一选定范围时，差异中的删除才能用于判断实际文件已经消失。某目录暂时读不到时，应保留此前的快照（snapshot），等采集完成再发布新版。
+
+### 首次同步一个 crate，再应用一次补丁（patch）
+
+用 `json` 编码第一次完整快照。后续以两份结构快照调用 `capture_module_update`，得到 `SnapshotUpdate::diff` 和 `SnapshotUpdate::patch`。远端可单独解码 `ModuleDiff` 来展示变化，也可在匹配的旧 `ModuleSnapshot` 上应用 `ModulePatch`。示例中的文件在两个位置保留同一个文件标识（file ID）。差异显示旧位置删除和新位置新增。
+
+```rust
+# #[cfg(feature = "json")]
+fn main() {
+    use pi_rust_outline::{
+        diff::DiffInput,
+        inventory::{FileInventory, InventoryEntry, VirtualPath},
+        serialization::{ArchiveKind, ArchiveLimits, JsonCodec, ModuleScope, RecordKind, Serializer},
+    };
+    use std::sync::Arc;
+
+    let sender = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    let receiver = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    let scope = ModuleScope::Crate(5);
+    let inventory = |path| {
+        FileInventory::new(
+            [
+                InventoryEntry::File { path: VirtualPath::new(0, "src/lib.rs").unwrap(), file_id: 1, rust: None },
+                InventoryEntry::File { path: VirtualPath::new(0, path).unwrap(), file_id: 2, rust: None },
+            ],
+            [VirtualPath::new(0, "").unwrap()],
+        ).unwrap()
+    };
+    let old = sender.capture_module_snapshot(
+        scope, DiffInput { snapshot: 1, view: &inventory("src/cache.rs") },
+    ).unwrap();
+    let new = sender.capture_module_snapshot(
+        scope, DiffInput { snapshot: 2, view: &inventory("src/net/cache.rs") },
+    ).unwrap();
+    let base = receiver.decode(&sender.encode(&old).unwrap(), Some(ArchiveKind::ModuleSnapshot)).unwrap();
+    let update = sender.capture_module_update(&old, &new, &[]).unwrap();
+    let diff = receiver.decode(&sender.encode(&update.diff).unwrap(), Some(ArchiveKind::ModuleDiff)).unwrap();
+    let kinds: Vec<_> = diff.records.iter()
+        .filter(|record| record.kind == RecordKind::Change)
+        .map(|record| record.type_name.as_str())
+        .collect();
+    assert_eq!(kinds, ["removed", "added", "added"]);
+
+    let patch = receiver.decode(&sender.encode(&update.patch).unwrap(), Some(ArchiveKind::ModulePatch)).unwrap();
+    let updated = receiver.apply_patch(&base, &patch).unwrap();
+    assert_eq!(updated, new);
+}
+# #[cfg(not(feature = "json"))]
+# fn main() {}
+```
+
+`ModuleSnapshot` 的目录及文件记录通过 `parent` 连接，`path` 字段提供虚拟根和相对路径，文件另有 `file_id`。`ModuleDiff` 的变化记录用 `type_name` 区分 `removed`、`added` 及 `file_modified_time_changed`，相同字段保存变化对象。文件或目录位置不同的结果由增删表达。原节点保持时可以只新增新节点。模块树使用档案格式 2，格式号由库设置和校验。自定义编解码器（codec）可通过同一 `Codec` 传输这些档案，须能表达新增类别及其记录。
+
+### 向两个远端发工作区的多轮更新
+
+以下工作区含两个成员。两个远端最初持有第 10 版，一个按顺序接收更新，另一个错过第 20 版。调用方可从保存的两个版本直接构造跨版本补丁。若只观察到某个文件的修改时间变化，可把该文件标识传入第三个参数。提示保留在差异中，结构补丁用零条节点操作推进版本。没有提示时传 `&[]`。
+
+```rust
+# #[cfg(feature = "json")]
+fn main() {
+    use pi_rust_outline::{
+        diff::DiffInput,
+        inventory::{FileInventory, InventoryEntry, VirtualPath},
+        serialization::{Archive, ArchiveKind, ArchiveLimits, JsonCodec, ModuleScope, RecordKind, Serializer},
+    };
+    use std::sync::Arc;
+
+    let sender = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    let receiver = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    let snapshot = |number, decoder_path, with_empty_dir| {
+        let mut entries = [
+            (1, decoder_path),
+            (2, "crates/app/src/lib.rs"),
+        ].map(|(file_id, path)| InventoryEntry::File {
+            path: VirtualPath::new(0, path).unwrap(), file_id, rust: None,
+        }).to_vec();
+        if with_empty_dir {
+            entries.push(InventoryEntry::Directory {
+                path: VirtualPath::new(0, "crates/app/tests").unwrap(),
+            });
+        }
+        let inventory = FileInventory::new(entries, [VirtualPath::new(0, "").unwrap()]).unwrap();
+        sender.capture_module_snapshot(
+            ModuleScope::Workspace(8), DiffInput { snapshot: number, view: &inventory },
+        ).unwrap()
+    };
+    let transfer = |archive: &Archive| {
+        receiver.decode(&sender.encode(archive).unwrap(), Some(archive.kind)).unwrap()
+    };
+    let ten = snapshot(10, "crates/decoder/src/codec.rs", false);
+    let twenty = snapshot(20, "crates/decoder/src/net/codec.rs", true);
+    let thirty = snapshot(30, "crates/decoder/src/net/codec.rs", true);
+    let mut first = transfer(&ten);
+    let mut second = transfer(&ten);
+
+    let step = sender.capture_module_update(&ten, &twenty, &[]).unwrap();
+    first = receiver.apply_patch(&first, &transfer(&step.patch)).unwrap();
+    let step = sender.capture_module_update(&twenty, &thirty, &[2]).unwrap();
+    let diff = transfer(&step.diff);
+    assert!(diff.records.iter().any(|row| row.type_name == "file_modified_time_changed"));
+    let patch = transfer(&step.patch);
+    assert_eq!(patch.kind, ArchiveKind::ModulePatch);
+    assert!(patch.records.iter().all(|row| row.kind != RecordKind::Change));
+    first = receiver.apply_patch(&first, &patch).unwrap();
+
+    assert!(receiver.apply_patch(&second, &patch).is_err());
+    assert_eq!(second, ten);
+    let catch_up = sender.capture_module_update(&ten, &thirty, &[]).unwrap();
+    second = receiver.apply_patch(&second, &transfer(&catch_up.patch)).unwrap();
+    assert_eq!(first, thirty);
+    assert_eq!(second, thirty);
+
+    let reverse = sender.capture_module_update(&thirty, &ten, &[]).unwrap();
+    assert_eq!(receiver.apply_patch(&second, &transfer(&reverse.patch)).unwrap(), ten);
+}
+# #[cfg(not(feature = "json"))]
+# fn main() {}
+```
+
+- `capture_module_update` 接受同一范围的任意两个快照。同一快照与自身比较时，第三个参数须为空。两个不同快照版本的树结构可能相同。
+- 修改时间（modification time）提示须指向两端同一路径上的同一文件。调用方应从两个时点的观察取得这一事实。需要确定实际的源码变化时，使用单文件差异（diff）。
+- `apply_patch` 会核对范围、旧快照版本及两个结构摘要（digest）。校验失败时旧档案仍可读取。传输跳步时，可从已持有版本直接构造补丁，或者重新发送目标版本的完整快照。
+- 差异和补丁的传输量取决于变化记录及路径长度。一个大目录改名可能涉及多个后代节点。可按 `encode(...).len()` 选择适合本次传输的档案。
+
+### 从结构节点打开语法树（syntax tree）或单文件大纲（file outline）
+
+用文件节点的 `file_id` 查找在同一范围内保存的文件视图。宿主（host）为历史视图另行提供修订号（revision）和 Rust 版本（edition），以选定对应的语法树和大纲。目录变更后，未改动内容的文件视图可以继续使用。下面把结构快照、语法树与单文件大纲分别编码，接收端用文件标识、已知修订号和 Rust 版本核对两份文件视图。
+
+```rust
+# #[cfg(feature = "json")]
+fn main() {
+    use pi_rust_outline::{
+        diff::DiffInput,
+        inventory::{FileInventory, InventoryEntry, VirtualPath},
+        outline::FileOutline,
+        serialization::{Archive, ArchiveInput, ArchiveLimits, ArchiveValue, JsonCodec, ModuleScope, Serializer},
+        source::{FileVersion, SourceText},
+        syntax::{ParsedFile, RustEdition},
+    };
+    use std::sync::Arc;
+
+    let version = FileVersion { file_id: 42, revision: 9 };
+    let inventory = FileInventory::new([InventoryEntry::File {
+        path: VirtualPath::new(0, "src/net/cache.rs").unwrap(),
+        file_id: version.file_id,
+        rust: None,
+    }], []).unwrap();
+    let source = SourceText::from_bytes(version, b"pub fn get() -> u8 { 1 }".to_vec(), 1024).unwrap();
+    let parsed = ParsedFile::parse(Arc::new(source), RustEdition::Rust2021);
+    let outline = FileOutline::from_parsed(&parsed);
+    let local = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    let remote = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    let capture = local.capture_module_snapshot(
+        ModuleScope::Crate(5), DiffInput { snapshot: 6, view: &inventory },
+    ).unwrap();
+    let transfer = |archive: &Archive| {
+        remote.decode(&local.encode(archive).unwrap(), Some(archive.kind)).unwrap()
+    };
+    let structure = transfer(&capture);
+    let syntax_archive = transfer(&local.capture(ArchiveInput::Syntax(parsed.root())).unwrap());
+    let outline_archive = transfer(&local.capture(ArchiveInput::FileOutline(&outline)).unwrap());
+    let file = structure.records.iter().find(|record| {
+        record.fields.iter().any(|field| {
+            field.name == "file_id" && field.value == ArchiveValue::Id(version.file_id.to_string())
+        })
+    }).unwrap();
+    let path = file.fields.iter().find_map(|field| match (&*field.name, &field.value) {
+        ("path", ArchiveValue::Path(path)) => Some(path.relative.as_str()),
+        _ => None,
+    }).unwrap();
+    assert_eq!(path, "src/net/cache.rs");
+    assert_eq!(syntax_archive.files[0].file_id, version.file_id.to_string());
+    assert_eq!(syntax_archive.files[0].revision, version.revision.to_string());
+    assert_eq!(syntax_archive.files[0], outline_archive.files[0]);
+
+    let node = outline.roots().next().unwrap();
+    assert_eq!(node.syntax(&parsed).unwrap().span(), node.span());
+}
+# #[cfg(not(feature = "json"))]
+# fn main() {}
+```
+
+处理文件内容的多轮同步时，继续按文件标识和修订号发送语法树补丁和大纲补丁。结构快照中的文件路径可以与源码中的逻辑路径（logical path）同时展示。逻辑路径以具体编译实例（crate instance）的模块树为准，可通过 [按文件标识查询模块路径](#archive-module-paths) 获取。归档的文件表和记录表下标各自在所属档案内有效，跨档案使用文件标识加版本关联。接收方需要从大纲跳到具体语法节点时，用同源的 `ParsedFile` 调用 `OutlineNode::syntax`。
