@@ -10,7 +10,7 @@ use pi_rust_outline::comments::{
     CommentLookupError, CommentOptions, CommentOwnership, CommentResponse, CommentSelection,
     CommentStatus, ExtractedKind,
 };
-use pi_rust_outline::outline::{OutlineName, OutlineNode};
+use pi_rust_outline::outline::{FileOutline, OutlineName, OutlineNode};
 use pi_rust_outline::source::{FileVersion, SourceText};
 use pi_rust_outline::syntax::{ParsedFile, RustEdition};
 
@@ -216,6 +216,76 @@ fn test_design_and_mermaid_link_to_the_same_declaration() {
         .runs()
         .iter()
         .all(|run| run.status == CommentStatus::NotRun));
+}
+
+/// `OutlineNode::comments` 直接借用同次解析绑定的注释（comment）及原始位置。
+#[test]
+fn test_outline_nodes_borrow_attached_comments() {
+    let input = source(concat!(
+        "//! 文件说明\r\n",
+        "mod m {\r\n//! 模块说明\r\n",
+        "//@to_design: 设计说明\r\n",
+        "/// 函数说明\r\n",
+        "/** 补充说明 */\r\n",
+        "fn read() { let a = 0; /* 函数体 */ let _ = a; }\r\n",
+        "fn plain() {}\r\n}\r\n",
+        "fn incomplete(\r\n",
+    ));
+    let parsed = ParsedFile::parse(Arc::clone(&input), EDITION);
+    let outline = FileOutline::from_parsed(&parsed);
+    drop(parsed);
+    assert!(!outline.diagnostics().is_empty());
+
+    let module = outline.roots().find(|node| name(node) == Some("m")).unwrap();
+    let module_comments: Vec<_> = module.comments().map(|comment| comment.raw()).collect();
+    assert_eq!(module_comments, ["//! 模块说明\r"]);
+
+    let function = module
+        .children()
+        .find(|node| name(node) == Some("read"))
+        .unwrap();
+    let comments = function.comments();
+    assert_eq!(comments.len(), 3);
+    let expected = [
+        (
+            "//@to_design: 设计说明\r",
+            "@to_design: 设计说明",
+            CommentOwnership::AdjacentDeclaration,
+        ),
+        ("/// 函数说明\r", " 函数说明", CommentOwnership::RustDoc),
+        ("/** 补充说明 */", " 补充说明 ", CommentOwnership::RustDoc),
+    ];
+    for (comment, (raw, body, ownership)) in comments.zip(expected) {
+        let start = input.text().find(raw).unwrap() as u32;
+        assert_eq!(
+            comment.span(),
+            input.span(start, start + raw.len() as u32).unwrap()
+        );
+        assert_eq!(comment.raw(), raw);
+        assert_eq!(comment.body(), body);
+        assert!(std::ptr::eq(comment.raw(), input.slice(comment.span()).unwrap()));
+        let original_body = input.slice(comment.body_span()).unwrap();
+        assert!(std::ptr::eq(comment.body(), original_body));
+        let owner = comment.owner().unwrap();
+        assert_eq!(owner.ownership(), ownership);
+        assert_eq!(owner.outline(&outline).unwrap().index(), function.index());
+    }
+    let plain = module
+        .children()
+        .find(|node| name(node) == Some("plain"))
+        .unwrap();
+    assert_eq!(plain.comments().len(), 0);
+
+    let from_source = FileOutline::parse(input, EDITION);
+    assert_eq!(
+        from_source
+            .nodes()
+            .find(|node| name(node) == Some("read"))
+            .unwrap()
+            .comments()
+            .len(),
+        expected.len()
+    );
 }
 
 // @trace 3

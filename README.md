@@ -27,7 +27,7 @@
 | 默认，`pi-rust-outline = "0.1"` | 文件清单（inventory）、源码输入和文件内容提交（file content submission），无运行依赖（runtime dependency） |
 | `cargo` | 从 Cargo 清单（Cargo manifest）字节识别目录角色，可独立启用 |
 | `syntax` | 单文件解析（single-file parsing）、两种视图及其关联、目录大纲（directory outline）、逻辑模块树（logical module tree）、注释提取（comment extraction）、外部库依赖（external crate dependency）查询、快照（snapshot）、分页（pagination）、跨版本比较（diff）、单文件和模块树快照补丁（snapshot patch）、跨模块符号索引（symbol index）及其快照同步、字符图（text diagram）及自定义编解码器（codec） |
-| `json` | 自动开启 `syntax`，增加基于 `serde_json` 的默认 JSON 编解码器（default JSON codec） |
+| `json` | 自动开启 `syntax`，增加基于 `serde_json` 的默认 JSON 编解码器（default JSON codec）和带 gzip 的档案传输 |
 
 启用 `syntax` 时，在最终应用的 `Cargo.toml` 中使用以下配置。需要默认 JSON 编解码器（default JSON codec）时，将 `features = ["syntax"]` 改为 `features = ["json"]`。两者需要相同的追踪（tracing）及同步释放（synchronous drop）配置。
 
@@ -426,7 +426,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 注释（comment）的读取、同步验证及提取
 
-启用 `syntax` 后，`comments::parse_syntax`、`parse_outline` 或 `parse_views` 可在生成选定视图时同步提取注释。用 `CommentIndex::from_syntax` 或 `CommentIndex::from_outline` 从已有结果建立注释索引（comment index）。`comments` 遍历完整注释，`for_outline` 和 `for_syntax` 查询确切归属的注释。用 `raw` 读取带符号的原始注释，`body` 读取正文，`owner` 查看可确认的归属。
+### 从大纲条目（outline node）读取注释
+
+启用 `syntax` 后，从 `outline.nodes()` 或 `node.children()` 取得的条目都可以用 `node.comments()` 读取确切归属该条目的注释。注释在构建 `FileOutline` 时从同次具体语法树（CST）绑定，按原文顺序返回。没有归属该条目的注释时，返回空迭代器（iterator）。`raw()` 和 `span()` 给出完整词元（token）的原文和位置，`body()` 和 `body_span()` 给出正文和位置。两段文本都从共享的 `SourceText` 借用。
+
+```rust
+# #[cfg(feature = "syntax")]
+fn main() {
+    use pi_rust_outline::{
+        outline::FileOutline,
+        source::{FileVersion, SourceText},
+        syntax::RustEdition,
+    };
+    use std::sync::Arc;
+
+    let bytes = "/// 读取输入\nfn read() {}\nfn plain() {}\n".as_bytes().to_vec();
+    let source = SourceText::from_bytes(FileVersion { file_id: 1, revision: 0 }, bytes, 1024).unwrap();
+    let outline = FileOutline::parse(Arc::new(source), RustEdition::Rust2021);
+    let mut nodes = outline.nodes();
+    let read = nodes.next().unwrap();
+    let comment = read.comments().next().unwrap();
+    assert_eq!(comment.raw(), "/// 读取输入");
+    assert_eq!(outline.source().slice(comment.span()), Some(comment.raw()));
+    assert_eq!(outline.source().slice(comment.body_span()), Some(" 读取输入"));
+    assert_eq!(nodes.next().unwrap().comments().len(), 0);
+}
+# #[cfg(not(feature = "syntax"))]
+# fn main() {}
+```
+
+用注释索引（comment index）遍历整个文件的注释，包括文件根的注释和未确认归属的词元。`CommentIndex::from_syntax` 从已有解析结果取得索引，`CommentIndex::from_outline` 按大纲的原文重新解析并建立索引。`for_outline` 和 `for_syntax` 可用索引查询确切归属，`owner()` 可从一条注释定位其归属。
+
+### 同步提取及验证
+
+`comments::parse_syntax`、`parse_outline` 或 `parse_views` 可在生成选定视图时同步提取注释。
 
 默认提取 `//@to_design` 的同行正文，以及归属可确认的 Rust 文档注释中显式闭合的顶层 Mermaid 围栏（fenced code block）。符合紧邻规则的设计标记可关联类型或函数，独立设计标记也可保留提取结果。用 `runs` 读取未闭合围栏的位置。
 
@@ -474,8 +507,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         source, RustEdition::Rust2021, CommentOptions::default(), Some(&mut capture_section),
     );
     let function = outline.roots().next().expect("函数条目");
-    assert!(extracted.index().for_outline(&function)?
-        .any(|comment| comment.raw() == "/// ``` mermaid"));
+    assert!(function.comments().any(|comment| comment.raw() == "/// ``` mermaid"));
     let records = extracted.for_outline(&function)?.collect::<Vec<_>>();
     let design = records.iter().find(|item| item.kind() == &ExtractedKind::Design).expect("设计说明");
     assert_eq!(design.text(), "先检查输入");
@@ -1107,6 +1139,103 @@ fn main() {
 ```
 
 档案（archive）的文件表和记录表下标只在该档案内有效。示例用单一历史来源中的文件标识（file ID）和修订号（revision）查找快照（snapshot），并核对完整文件表项。多个来源可能使用相同编号，请按来源分开保存，并核对原文、Rust 版本（edition）和适用的路径。完整差异档案还可以用 `Archive::source_text` 直接读取包含原文的位置。仅有位置证据时，从匹配的视图读取原文。收到不合法的档案时处理 `CodecError`。视图暂缺、候选有歧义或变化待定时，可先展示已知变化，等该侧视图可用后再定位。
+
+<a id="json-transport-compression"></a>
+
+## 用 gzip 传输档案（archive）
+
+启用 `json` 后，用 `Serializer<JsonCodec>::encode_transport(&archive)` 发送一份档案。默认使用 6 级 gzip。接收端用 `decode_transport(&bytes, expected)` 根据包头（header）选择解压方式，再执行已有的 JSON 解码和档案校验。三种接口返回 `pi_result::Result`。
+
+单次发送可调用 `encode_transport_with_compression(&archive, compress)`。`Some(CompressLevel::new(1)?)` 选择 1 级，`Some(CompressLevel::new(9)?)` 选择 9 级，`None` 发送带包头的原始 JSON。合法级别为 0 到 9，0 级仍使用 gzip 格式。`encode` 和 `decode` 直接收发原始 JSON，可用于已经对接原 JSON 格式的接收端。
+
+### 压缩一个大纲快照（outline snapshot）
+
+```rust
+# #[cfg(feature = "json")]
+fn main() {
+    use pi_rust_outline::{
+        outline::FileOutline,
+        serialization::{ArchiveInput, ArchiveKind, ArchiveLimits, CompressLevel, JsonCodec, Serializer},
+        source::{FileVersion, SourceText},
+        syntax::RustEdition,
+    };
+    use std::sync::Arc;
+
+    let sender = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    let receiver = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    let rust = format!("{}pub fn read() {{}}\n", "/// 读取输入\n".repeat(128));
+    let source = SourceText::from_bytes(
+        FileVersion { file_id: 1, revision: 1 }, rust.as_bytes().to_vec(), 4096,
+    ).unwrap();
+    let outline = FileOutline::parse(Arc::new(source), RustEdition::Rust2021);
+    let snapshot = sender.capture(ArchiveInput::FileOutline(&outline)).unwrap();
+
+    let plain_json = sender.encode(&snapshot).unwrap();
+    let packet = sender.encode_transport(&snapshot).unwrap();
+    assert!(packet.len() < plain_json.len());
+    let restored = receiver.decode_transport(&packet, Some(ArchiveKind::Outline)).unwrap();
+    assert_eq!(restored, snapshot);
+    assert_eq!(restored.files[0].text.as_deref(), Some(rust.as_str()));
+
+    for compress in [Some(CompressLevel::new(1).unwrap()), None] {
+        let bytes = sender.encode_transport_with_compression(&snapshot, compress).unwrap();
+        assert_eq!(receiver.decode_transport(&bytes, Some(ArchiveKind::Outline)).unwrap(), snapshot);
+    }
+}
+# #[cfg(not(feature = "json"))]
+# fn main() {}
+```
+
+实测以本库一份 18,896 字节的 `src/outline.rs` 为输入，生成 151 条大纲条目。原始 JSON 为 94,596 字节，关闭压缩的传输包为 94,602 字节，默认 6 级 gzip 包为 12,108 字节，含包头（header）约减少 87.2%。体积随档案内容变化。
+
+### 发送并重放一个压缩补丁（patch）
+
+```rust
+# #[cfg(feature = "json")]
+fn main() {
+    use pi_rust_outline::{
+        diff::{DiffInput, DiffOptions},
+        outline::FileOutline,
+        serialization::{ArchiveInput, ArchiveKind, ArchiveLimits, JsonCodec, Serializer},
+        source::{FileVersion, SourceText},
+        syntax::RustEdition,
+    };
+    use std::sync::Arc;
+
+    let sender = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    let receiver = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    let parse = |revision, text: &str| {
+        let source = SourceText::from_bytes(
+            FileVersion { file_id: 1, revision }, text.as_bytes().to_vec(), 1024,
+        ).unwrap();
+        FileOutline::parse(Arc::new(source), RustEdition::Rust2021)
+    };
+    let before = parse(1, "/// 读取输入\npub fn read() -> u8 { 1 }\n");
+    let after = parse(2, "/// 读取输入\npub fn read() -> u8 { 2 }\n");
+    let baseline = sender.capture(ArchiveInput::FileOutline(&before)).unwrap();
+    let initial = sender.encode_transport(&baseline).unwrap();
+    let remote_before = receiver.decode_transport(&initial, Some(ArchiveKind::Outline)).unwrap();
+
+    let update = sender.capture_outline_update(
+        DiffInput { snapshot: 10, view: &before },
+        DiffInput { snapshot: 20, view: &after },
+        DiffOptions::default(), &[],
+    ).unwrap();
+    let diff_bytes = sender.encode_transport(&update.diff).unwrap();
+    let patch_bytes = sender.encode_transport(&update.patch).unwrap();
+    let diff = receiver.decode_transport(&diff_bytes, Some(ArchiveKind::OutlineDiff)).unwrap();
+    let patch = receiver.decode_transport(&patch_bytes, Some(ArchiveKind::OutlinePatch)).unwrap();
+    assert_eq!(diff, update.diff);
+    let remote_after = receiver.apply_patch(&remote_before, &patch).unwrap();
+    assert_eq!(remote_after, sender.capture(ArchiveInput::FileOutline(&after)).unwrap());
+}
+# #[cfg(not(feature = "json"))]
+# fn main() {}
+```
+
+- 完整语法树（CST）、单文件大纲（file outline）、目录大纲（directory outline）和逻辑模块树（logical module tree）档案中，已有的完整文件源码随 JSON 一起压缩。`capture_module_snapshot` 生成的结构快照（snapshot）及其补丁只保存结构变化相关的资料，也可用同样的传输接口。
+- `SyntaxPatch` 和 `OutlinePatch` 在原文件的字节范围（byte range）上表达编辑。插入或替换携带新文本，纯删除仅需位置和空替换文本。重放时从旧快照取保留的源码。全文件替换时，插入内容可能覆盖整个新文件。
+- `ArchiveLimits::encoded_bytes` 同时约束传输包和展开后的 JSON。遇到损坏或截断的包、未知压缩方式或超出限额，接收端会得到明确的 `pi_result` 错误。版本（version）、源码位置及补丁摘要（digest）仍由对应档案操作校验。很小的补丁可比较实际字节数后，用 `None` 关闭本次压缩。
 
 <a id="remote-snapshot-patch"></a>
 

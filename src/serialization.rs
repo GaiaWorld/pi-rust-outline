@@ -9,6 +9,8 @@ use crate::module_tree::ModuleTree;
 use crate::outline::{FileOutline, OutlineNode};
 use crate::symbols::{SymbolDiff, SymbolIndex, SymbolOccurrence};
 use crate::syntax::{ParsedFile, RustEdition, SyntaxElement};
+#[cfg(feature = "json")]
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::{fmt, io};
 
@@ -458,6 +460,89 @@ pub struct SymbolArchiveBinding<'a> {
 #[derive(Default)]
 pub struct JsonCodec;
 
+/// gzip 压缩级别。合法级别为 0 到 9，默认值为 6。
+#[cfg(feature = "json")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompressLevel(u8);
+
+#[cfg(feature = "json")]
+impl CompressLevel {
+    /// 校验并构造压缩级别。0 级仍使用 gzip 格式。
+    pub fn new(level: u8) -> pi_result::Result<Self> {
+        Self::new_inner(level)
+    }
+}
+
+#[cfg(feature = "json")]
+impl Default for CompressLevel {
+    fn default() -> Self {
+        Self(6)
+    }
+}
+
+#[cfg(feature = "json")]
+impl Serializer<JsonCodec> {
+    /// 将一份经过校验的档案（archive）编码为带包头的传输包，使用 6 级 gzip。
+    ///
+    /// `ArchiveLimits::encoded_bytes` 同时约束原始 JSON 和传输包的字节数。
+    pub fn encode_transport(&self, archive: &Archive) -> pi_result::Result<Vec<u8>> {
+        self.encode_transport_with_compression(archive, Some(CompressLevel::default()))
+    }
+
+    /// 编码一份档案的传输包。`Some(level)` 使用指定的 gzip 级别，`None` 使用原始 JSON。
+    ///
+    /// 接收端使用 [`Self::decode_transport`]，从包头识别压缩方式。
+    pub fn encode_transport_with_compression(
+        &self,
+        archive: &Archive,
+        compress: Option<CompressLevel>,
+    ) -> pi_result::Result<Vec<u8>> {
+        // 两种视图及补丁的完整回读见 tests/snapshot_patch.rs 的传输重放测试。
+        let payload = self
+            .encode(archive)
+            .map_err(|error| transport_codec_error(error, ErrorKind::Internal))?;
+        self.codec
+            .pack_transport(&payload, compress, self.limits.encoded_bytes)
+    }
+
+    /// 读取一份完整传输包，按包头解压，再校验档案及可选类别。
+    ///
+    /// 传输包及展开后的 JSON 都受 `ArchiveLimits::encoded_bytes` 约束。
+    /// 损坏的包、未知版本或压缩方式以及超出限额均返回错误。
+    pub fn decode_transport(
+        &self,
+        input: &[u8],
+        expected: Option<ArchiveKind>,
+    ) -> pi_result::Result<Archive> {
+        // 包头、完整 gzip 流及限额见 tests/snapshot_patch.rs 的传输错误测试。
+        let payload = self
+            .codec
+            .unpack_transport(input, self.limits.encoded_bytes)?;
+        self.decode(&payload, expected)
+            .map_err(|error| transport_codec_error(error, ErrorKind::Corrupted))
+    }
+}
+
+#[cfg(feature = "json")]
+impl JsonCodec {
+    fn pack_transport(
+        &self,
+        payload: &[u8],
+        compress: Option<CompressLevel>,
+        limit: u32,
+    ) -> pi_result::Result<Vec<u8>> {
+        self.pack_transport_inner(payload, compress, limit)
+    }
+
+    fn unpack_transport<'a>(
+        &self,
+        input: &'a [u8],
+        limit: u32,
+    ) -> pi_result::Result<Cow<'a, [u8]>> {
+        self.unpack_transport_inner(input, limit)
+    }
+}
+
 // 内部设计（internal design）。
 // 从实际选择取得原文和记录。档案在输入输出两端都检查版本、层级、范围和资源。
 // 注释归属先核对整份原文及 Rust 版本，再以实际注释及其归属确认档案（archive）的定位证据。
@@ -713,3 +798,6 @@ impl Codec for JsonCodec {
 }
 
 include!("serialization_inner.rs");
+
+#[cfg(feature = "json")]
+include!("serialization_transport.rs");

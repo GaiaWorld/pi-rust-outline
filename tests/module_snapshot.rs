@@ -179,6 +179,18 @@ fn test_workspace_snapshots_round_trip_and_replay_across_versions() {
     let remote_after = receiver.apply_patch(&remote_before, &remote_patch).unwrap();
     assert_eq!(remote_after, after);
     assert_eq!((diff.version, remote_patch.version), (2, 2));
+    let packet = sender.encode_transport(&before).unwrap();
+    let zipped_before = receiver
+        .decode_transport(&packet, Some(before.kind))
+        .unwrap();
+    let packet = sender.encode_transport(&update.patch).unwrap();
+    let zipped_patch = receiver
+        .decode_transport(&packet, Some(update.patch.kind))
+        .unwrap();
+    assert_eq!(
+        receiver.apply_patch(&zipped_before, &zipped_patch).unwrap(),
+        after
+    );
     let backwards = sender.capture_module_update(&after, &before, &[]).unwrap();
     assert_eq!(
         receiver

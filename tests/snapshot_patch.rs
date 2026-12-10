@@ -2,11 +2,12 @@
 
 #![cfg(feature = "json")]
 
+use pi_result::{ErrorKind, Stage};
 use pi_rust_outline::diff::{DiffInput, DiffOptions, DiffStatus, SyntaxDiff};
 use pi_rust_outline::outline::FileOutline;
 use pi_rust_outline::serialization::{
     Archive, ArchiveError, ArchiveInput, ArchiveKind, ArchiveLimit, ArchiveLimits, ArchiveValue,
-    JsonCodec, RecordKind, Serializer, SnapshotUpdate,
+    CompressLevel, JsonCodec, RecordKind, Serializer, SnapshotUpdate,
 };
 use pi_rust_outline::source::{FileVersion, SourceText};
 use pi_rust_outline::syntax::{ParsedFile, RustEdition};
@@ -65,6 +66,153 @@ fn views(sender: &Serializer<JsonCodec>, parsed: &ParsedFile) -> [Archive; 2] {
             .capture(ArchiveInput::FileOutline(&FileOutline::from_parsed(parsed)))
             .unwrap(),
     ]
+}
+
+/// `Serializer::encode_transport`、`encode_transport_with_compression` 和 `decode_transport`
+/// 可还原两种快照（snapshot）并重放补丁（patch）。
+#[test]
+fn test_transport_preserves_syntax_and_outline_snapshot_replay() {
+    let sender = json();
+    let receiver = json();
+    let text = format!(
+        "{}pub fn read() -> u8 {{ 1 }}\r\n",
+        "// 共享源码\r\n".repeat(256)
+    );
+    let before = parse(42, 1, &text);
+    let after = parse(42, 2, &text.replace("{ 1 }", "{ 2 }"));
+    let old_views = views(&sender, &before);
+    let new_views = views(&sender, &after);
+
+    for ((before, after), update) in old_views
+        .iter()
+        .zip(&new_views)
+        .zip(updates(&sender, &before, &after))
+    {
+        let legacy = sender.encode(before).unwrap();
+        let default_packet = sender.encode_transport(before).unwrap();
+        let plain_packet = sender
+            .encode_transport_with_compression(before, None)
+            .unwrap();
+        assert_eq!(
+            default_packet,
+            sender
+                .encode_transport_with_compression(before, Some(CompressLevel::new(6).unwrap()),)
+                .unwrap()
+        );
+        assert!(default_packet.len() < legacy.len());
+        assert!(plain_packet.ends_with(&legacy));
+        let restored = receiver
+            .decode_transport(&default_packet, Some(before.kind))
+            .unwrap();
+        assert_eq!(restored, *before);
+        assert_eq!(
+            receiver.decode_transport(&plain_packet, None).unwrap(),
+            restored
+        );
+        assert_eq!(receiver.decode(&legacy, None).unwrap(), restored);
+
+        let packet = sender
+            .encode_transport_with_compression(&update.patch, None)
+            .unwrap();
+        let patch = receiver
+            .decode_transport(&packet, Some(update.patch.kind))
+            .unwrap();
+        assert_eq!(receiver.apply_patch(&restored, &patch).unwrap(), *after);
+        let packet = sender.encode_transport(&update.patch).unwrap();
+        assert_eq!(receiver.decode_transport(&packet, None).unwrap(), patch);
+    }
+}
+
+/// `Serializer::encode_transport_with_compression` 和 `decode_transport` 返回格式（format）、
+/// 解压及预算错误。
+#[test]
+fn test_transport_checks_headers_compressed_streams_and_limits() {
+    let sender = json();
+    let parsed = parse(
+        42,
+        1,
+        &format!("{}fn read() {{}}\n", "/// 共享源码\n".repeat(256)),
+    );
+    let archive = views(&sender, &parsed).into_iter().nth(1).unwrap();
+    let packet = sender.encode_transport(&archive).unwrap();
+    for level in [0, 1, 9] {
+        let packet = sender
+            .encode_transport_with_compression(&archive, Some(CompressLevel::new(level).unwrap()))
+            .unwrap();
+        assert_eq!(packet[5], 1);
+        assert_eq!(sender.decode_transport(&packet, None).unwrap(), archive);
+    }
+    assert_eq!(
+        CompressLevel::new(10).unwrap_err().current_context(),
+        &ErrorKind::InvalidInput
+    );
+
+    let error = |input: &[u8]| {
+        *sender
+            .decode_transport(input, None)
+            .unwrap_err()
+            .current_context()
+    };
+    assert_eq!(error(&packet[..3]), ErrorKind::Corrupted);
+    let mut bad = packet.clone();
+    bad[0] ^= 1;
+    assert_eq!(error(&bad), ErrorKind::Corrupted);
+    bad.clone_from(&packet);
+    bad[4] = u8::MAX;
+    assert_eq!(error(&bad), ErrorKind::Unsupported);
+    bad.clone_from(&packet);
+    bad[5] = u8::MAX;
+    assert_eq!(error(&bad), ErrorKind::Unsupported);
+    assert_eq!(error(&packet[..packet.len() - 1]), ErrorKind::Corrupted);
+    bad.clone_from(&packet);
+    bad.push(0);
+    assert_eq!(error(&bad), ErrorKind::Corrupted);
+    bad.clone_from(&packet);
+    let crc = bad.len() - 8;
+    bad[crc] ^= 1;
+    assert_eq!(error(&bad), ErrorKind::Corrupted);
+
+    let limited = Serializer::new(
+        Arc::new(JsonCodec),
+        ArchiveLimits {
+            encoded_bytes: packet.len() as u32,
+            ..ArchiveLimits::default()
+        },
+    );
+    let mut oversized = packet.clone();
+    oversized.push(0);
+    for (bytes, stage) in [
+        (&packet, "transport_decoded_json"),
+        (&oversized, "transport_packet"),
+    ] {
+        let error = limited.decode_transport(bytes, None).unwrap_err();
+        assert_eq!(error.current_context(), &ErrorKind::ResourceExhausted);
+        assert_eq!(
+            error.downcast_ref::<Stage>().map(|value| value.0),
+            Some(stage)
+        );
+    }
+    let error = limited.encode_transport(&archive).unwrap_err();
+    assert_eq!(error.current_context(), &ErrorKind::ResourceExhausted);
+    let exact = Serializer::new(
+        Arc::new(JsonCodec),
+        ArchiveLimits {
+            encoded_bytes: sender.encode(&archive).unwrap().len() as u32,
+            ..ArchiveLimits::default()
+        },
+    );
+    assert_eq!(exact.decode_transport(&packet, None).unwrap(), archive);
+    let error = exact
+        .encode_transport_with_compression(&archive, None)
+        .unwrap_err();
+    assert_eq!(error.current_context(), &ErrorKind::ResourceExhausted);
+    assert_eq!(
+        error.downcast_ref::<Stage>().map(|stage| stage.0),
+        Some("transport_packet")
+    );
+    assert!(sender
+        .decode_transport(&packet, Some(ArchiveKind::Syntax))
+        .is_err());
 }
 
 /// 分别回读两种补丁（patch），核对整份原文、层级、位置和语法诊断（syntax diagnostic）。

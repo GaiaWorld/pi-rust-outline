@@ -575,6 +575,13 @@ fn test_directory_and_logical_archives_keep_path_resolution_and_dependencies() {
         field(&logical.records[0], "file_record")
     );
     round_trip(&codec, &logical);
+    let packet = codec.encode_transport(&logical).unwrap();
+    assert_eq!(
+        codec
+            .decode_transport(&packet, Some(ArchiveKind::Outline))
+            .unwrap(),
+        logical
+    );
     let mut wrong_file = logical.clone();
     let index = wrong_file
         .records

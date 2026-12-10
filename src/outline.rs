@@ -9,14 +9,15 @@ use std::sync::Arc;
 
 use ra_ap_syntax::{SourceFile, SyntaxKind};
 
+use crate::comments::index::{Comment, CommentIndex};
 use crate::source::{SourceSpan, SourceText};
 use crate::syntax::{
     ParseKey, ParsedFile, RustEdition, SyntaxDiagnostic, SyntaxElement, SyntaxLocation,
 };
 
 // 内部设计（internal design）。提取借用同次带类型的树并保存可识别的声明。
-// 源码范围无法校验时保留条目，对应位置返回 None。交出后只持有共享源码、
-// 独立记录和诊断。文件根由 FileOutline 表示。
+// 源码范围无法校验时保留条目，对应位置返回 None。大纲持有共享源码、独立记录、
+// 同次诊断及注释索引（comment index）。文件根由 FileOutline 表示。
 // 按源码顺序先加入上级，再加入其下级。文件内声明通过实际词法容器归属，
 // 需要保存的嵌套块单独承接子项，同名条目按发现位置分别保存。将字段、变体、
 // 关联项和组导入分支定位到其所属条目。宏的词元树（token tree）作为原文范围
@@ -48,6 +49,7 @@ pub struct FileOutline {
     records: Vec<OutlineRecord>,
     attributes: Vec<ByteRange>,
     file_attribute_end: usize,
+    comments: Arc<CommentIndex>,
 }
 
 // @trace 2
@@ -244,12 +246,19 @@ impl FileOutline {
     }
 
     // @trace 9
-    /// 共享现有结果的原文，并从同次不可变语法树取得声明。
+    /// 共享现有结果的原文，并从同次不可变语法树取得声明及注释归属（comment ownership）。
     ///
     /// 同次语法诊断复制一次。结果独立拥有摘要及诊断，`parsed` 的借用可在调用返回后结束。
-    /// 提取工作量随读取的同次语法结构及诊断内容增长，在调用线程同步完成。
+    /// 在调用线程同步遍历语法结构及词元（token），保存确认的声明和注释索引（comment index）。
     pub fn from_parsed(parsed: &ParsedFile) -> Self {
+        Self::from_parsed_with_comments(parsed, CommentIndex::from_syntax(parsed))
+    }
+
+    // 组合构建从同一次解析取得注释索引（comment index），并把所有权共享给大纲。
+    pub(crate) fn from_parsed_with_comments(parsed: &ParsedFile, comments: Arc<CommentIndex>) -> Self {
         let key = parsed.key();
+        debug_assert_eq!(comments.key(), key);
+        debug_assert!(std::ptr::eq(comments.source(), parsed.source()));
         let (source, tree, diagnostics) = parsed.outline_input();
         let (records, attributes, file_attribute_end) = extract_inner(&source, &tree);
         Self {
@@ -259,6 +268,7 @@ impl FileOutline {
             records,
             attributes,
             file_attribute_end,
+            comments,
         }
     }
 
@@ -382,6 +392,15 @@ impl<'a> OutlineNode<'a> {
             self.outline.source(),
             &self.outline.attributes[self.record().attributes.clone()],
         )
+    }
+
+    /// 按源码顺序读取确切归属本条目的注释（comment）。
+    ///
+    /// 注释在生成大纲时从同次具体语法树（CST）绑定。没有确切归属本条目的注释时，
+    /// 返回空迭代器（iterator）。读取只借用大纲已有的记录和原文。
+    pub fn comments(&self) -> impl ExactSizeIterator<Item = Comment<'a>> + 'a {
+        // 同源范围和原文借用由 tests/comments.rs 的 test_outline_nodes_borrow_attached_comments 核对。
+        self.outline.comments.for_location(self.location())
     }
 
     /// 读取原始声明签名（signature）的范围。

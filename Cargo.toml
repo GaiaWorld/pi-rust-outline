@@ -1,6 +1,6 @@
 [package]
 name = "pi-rust-outline"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 description = "解析 Rust 源码并生成具体语法树（CST）、单文件大纲（file outline）与逻辑模块树（logical module tree）"
 license = "Apache-2.0"
@@ -28,10 +28,11 @@ syntax = [
     "dep:imara-diff", "dep:pi_result", "dep:sha2",
 ]
 
-# JSON 编解码器（codec）。
-json = ["syntax", "dep:serde", "dep:serde_json"]
+# JSON 编解码器（codec）及其传输格式。
+json = ["syntax", "dep:serde", "dep:serde_json", "dep:flate2"]
 
 [dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"], optional = true }
 imara-diff = { version = "0.2", default-features = false, optional = true }
 pi_result = { version = "0.2", optional = true }
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
