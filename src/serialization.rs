@@ -7,6 +7,7 @@ use crate::directory::DirectoryOutline;
 use crate::inventory::FileInventory;
 use crate::module_tree::ModuleTree;
 use crate::outline::{FileOutline, OutlineNode};
+use crate::symbols::{SymbolDiff, SymbolIndex, SymbolOccurrence};
 use crate::syntax::{ParsedFile, RustEdition, SyntaxElement};
 use std::sync::Arc;
 use std::{fmt, io};
@@ -16,6 +17,7 @@ use std::{fmt, io};
 pub const ARCHIVE_VERSION: u32 = 1;
 
 const MODULE_ARCHIVE_VERSION: u32 = 2;
+const SYMBOL_ARCHIVE_VERSION: u32 = 3;
 
 /// 本库接受的档案类别（archive kind）。
 #[cfg_attr(
@@ -46,12 +48,19 @@ pub enum ArchiveKind {
     ModuleDiff,
     /// 模块树快照（snapshot）的结构补丁（patch）。
     ModulePatch,
+    /// 一份完整的符号索引（symbol index）。
+    SymbolIndex,
+    /// 两份符号索引的语义差异（semantic diff）。
+    SymbolDiff,
+    /// 可重放到匹配符号索引上的补丁（patch）。
+    SymbolPatch,
 }
 
 impl ArchiveKind {
     fn format_version(self) -> u32 {
         match self {
             Self::ModuleSnapshot | Self::ModuleDiff | Self::ModulePatch => MODULE_ARCHIVE_VERSION,
+            Self::SymbolIndex | Self::SymbolDiff | Self::SymbolPatch => SYMBOL_ARCHIVE_VERSION,
             _ => ARCHIVE_VERSION,
         }
     }
@@ -437,6 +446,13 @@ pub struct ArchiveBinding<'a, T> {
     index: &'a CommentIndex,
 }
 
+/// 与一份视图档案核对过原文证据的符号索引借用。
+pub struct SymbolArchiveBinding<'a> {
+    archive: &'a Archive,
+    index: &'a SymbolIndex,
+    sources: Vec<Option<(crate::source::FileVersion, RustEdition)>>,
+}
+
 /// 可选的 UTF-8 JSON 默认编解码器（default JSON codec）。
 #[cfg(feature = "json")]
 #[derive(Default)]
@@ -541,14 +557,30 @@ impl<C: Codec> Serializer<C> {
         self.capture_module_update_inner(before, after, files_with_changed_mtime)
     }
 
+    /// 将完整的只读索引捕获为便携档案（archive）。
+    pub fn capture_symbol_index(&self, index: &SymbolIndex) -> pi_result::Result<Archive> {
+        self.capture_symbol_index_inner(index)
+    }
+
+    /// 由同一次比较产生可独立发送的符号差异（diff）和补丁（patch）。
+    pub fn capture_symbol_update(&self, diff: &SymbolDiff<'_>) -> pi_result::Result<SnapshotUpdate> {
+        self.capture_symbol_update_inner(diff)
+    }
+
+    /// 验证档案并恢复独立的只读索引。只读取档案携带的语义关系和位置。
+    pub fn restore_symbol_index(&self, archive: &Archive) -> pi_result::Result<SymbolIndex> {
+        self.restore_symbol_index_inner(archive)
+    }
+
     /// 将收到的补丁（patch）应用到匹配的旧档案（archive）。
     ///
     /// 单文件补丁核对文件版本、Rust 版本（edition）、结构及内容摘要。模块树补丁核对
-    /// 范围、基础快照版本、目录及文件结构的摘要。
+    /// 范围、基础快照版本、目录及文件结构的摘要。符号补丁核对对应范围及新旧索引摘要。
     /// 成功时返回新版完整档案。借用输入，应用失败时可继续读取旧档案。
     pub fn apply_patch(&self, before: &Archive, patch: &Archive) -> pi_result::Result<Archive> {
         match patch.kind {
             ArchiveKind::ModulePatch => self.apply_module_patch_inner(before, patch),
+            ArchiveKind::SymbolPatch => self.apply_symbol_patch_inner(before, patch),
             _ => self.apply_patch_inner(before, patch),
         }
     }
@@ -564,6 +596,10 @@ impl<C> Clone for Serializer<C> {
 }
 
 impl Archive {
+    /// 一次性核对大纲或语法档案与索引的所涉文件。随后可按本档案的记录编号查询。
+    pub fn bind_symbols<'a>(&'a self, index: &'a SymbolIndex) -> pi_result::Result<SymbolArchiveBinding<'a>> {
+        self.bind_symbols_inner(index)
+    }
     // @trace 6
     /// 从指定文件表位置借用合法的 UTF-8 半开区间。只有位置证据时返回空。
     pub fn source_text(&self, span: ArchiveSpan) -> Option<&str> {
@@ -617,6 +653,13 @@ impl Archive {
         index: &'a CommentIndex,
     ) -> Result<ArchiveBinding<'a, FileOutline>, ArchiveError> {
         self.bind_outline_inner(file, outline, index)
+    }
+}
+
+impl<'a> SymbolArchiveBinding<'a> {
+    /// 读取指定记录内的符号。大纲使用名称或签名范围，语法档案使用所选元素的范围。
+    pub fn in_record(&self, record: u32) -> pi_result::Result<Vec<SymbolOccurrence<'a>>> {
+        self.in_record_inner(record)
     }
 }
 

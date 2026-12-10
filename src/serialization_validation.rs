@@ -14,6 +14,9 @@ struct RecordScope {
 
 fn validate_archive(archive: &Archive, limits: ArchiveLimits) -> Result<(), ArchiveError> {
     check_version(archive)?;
+    if matches!(archive.kind, ArchiveKind::SymbolIndex | ArchiveKind::SymbolDiff | ArchiveKind::SymbolPatch) {
+        return validate_symbol_archive(archive, limits);
+    }
     if matches!(archive.kind, ArchiveKind::ModuleSnapshot | ArchiveKind::ModuleDiff | ArchiveKind::ModulePatch) {
         return validate_module_archive(archive, limits);
     }
@@ -30,7 +33,8 @@ fn validate_archive(archive: &Archive, limits: ArchiveLimits) -> Result<(), Arch
         ArchiveKind::SyntaxDiff | ArchiveKind::OutlineDiff => root.kind == Diff,
         ArchiveKind::CommentExtraction => root.kind == Extraction && archive.files.len() == 1,
         ArchiveKind::SyntaxPatch | ArchiveKind::OutlinePatch | ArchiveKind::ModuleSnapshot
-        | ArchiveKind::ModuleDiff | ArchiveKind::ModulePatch => false,
+        | ArchiveKind::ModuleDiff | ArchiveKind::ModulePatch | ArchiveKind::SymbolIndex
+        | ArchiveKind::SymbolDiff | ArchiveKind::SymbolPatch => false,
     };
     if !legal_root || root.parent.is_some() {
         return Err(ArchiveError::Record(0));

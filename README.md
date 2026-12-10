@@ -1,15 +1,15 @@
 # pi-rust-outline
 
-本库读取 Rust 源码，生成和比较具体语法树（CST）与模块大纲（module outline）。适合编辑器（editor）、源码浏览器（source browser）及文档工具（documentation tool）按原始位置展示语法、声明和注释（comment）。输入文件的内容、目录清单和构建配置由调用方提供。crate 和工作区（workspace）的目录及 Rust 文件结构可生成快照（snapshot）、差异（diff）和远端补丁（patch）。调用方负责读取文件、取得 Cargo 构建信息、收集宏展开（macro expansion）或名称解析（name resolution）结果。
+本库读取 Rust 源码，生成和比较具体语法树（CST）与模块大纲（module outline）。适合编辑器（editor）、源码浏览器（source browser）及文档工具（documentation tool）按原始位置展示语法、声明和注释（comment）。输入文件的内容、目录清单和构建配置由调用方提供。crate 和工作区（workspace）的目录及 Rust 文件结构可生成快照（snapshot）、差异（diff）和远端补丁（patch）。符号索引（symbol index）可跨模块和 crate 查询已解析的声明、引用及实现，并独立同步到远端。调用方负责读取文件、取得 Cargo 构建信息、收集宏展开（macro expansion）或名称解析（name resolution）结果。
 
-本库使用 Rust 2021。已验证的工具链（toolchain）为 `rustc 1.99.0-nightly (eff8269f7)`。验证范围包括默认、`syntax` 和 `json` 的调试配置，以及 `json` 的发布配置。
+本库使用 Rust 2021。已验证的工具链（toolchain）为 `rustc 1.99.0-nightly (eff8269f7)`。验证配置包括默认、`cargo`、`syntax`、`json,cargo`，以及 `json,cargo` 的发布构建（release build）。
 
 | 目标三元组（target triple） | 已验证范围 |
 | --- | --- |
 | `x86_64-unknown-linux-gnu` | Linux 原生编译和运行 |
 | `wasm32-unknown-unknown` | 交叉编译（cross-compilation），在浏览器专用工作线程（Dedicated Web Worker）运行 |
 | `x86_64-linux-android` | 交叉编译（cross-compilation），在 Android 9 API 28 虚拟设备运行 |
-| `x86_64-pc-windows-msvc` | 交叉编译（cross-compilation）和链接（linking），在 Windows `10.0.26300.0` 原生运行 |
+| `x86_64-pc-windows-msvc` | 在 Windows `10.0.26300.0` 原生编译和运行，覆盖上述五组配置 |
 
 本库目前未声明统一的最低支持 Rust 版本（MSRV）。开启 `syntax` 或 `json` 时，固定的解析器（parser）`ra_ap_syntax 0.0.369` 要求 Rust 1.98 或更新版本。传入 `RustEdition` 可分别选择 Rust 2015、2018、2021 或 2024 的解析规则。
 
@@ -26,7 +26,7 @@
 | --- | --- |
 | 默认，`pi-rust-outline = "0.1"` | 文件清单（inventory）、源码输入和文件内容提交（file content submission），无运行依赖（runtime dependency） |
 | `cargo` | 从 Cargo 清单（Cargo manifest）字节识别目录角色，可独立启用 |
-| `syntax` | 单文件解析（single-file parsing）、两种视图及其关联、目录大纲（directory outline）、逻辑模块树（logical module tree）、注释提取（comment extraction）、外部库依赖（external crate dependency）查询、快照（snapshot）、分页（pagination）、跨版本比较（diff）、单文件和模块树快照补丁（snapshot patch）、字符图（text diagram）及自定义编解码器（codec） |
+| `syntax` | 单文件解析（single-file parsing）、两种视图及其关联、目录大纲（directory outline）、逻辑模块树（logical module tree）、注释提取（comment extraction）、外部库依赖（external crate dependency）查询、快照（snapshot）、分页（pagination）、跨版本比较（diff）、单文件和模块树快照补丁（snapshot patch）、跨模块符号索引（symbol index）及其快照同步、字符图（text diagram）及自定义编解码器（codec） |
 | `json` | 自动开启 `syntax`，增加基于 `serde_json` 的默认 JSON 编解码器（default JSON codec） |
 
 启用 `syntax` 时，在最终应用的 `Cargo.toml` 中使用以下配置。需要默认 JSON 编解码器（default JSON codec）时，将 `features = ["syntax"]` 改为 `features = ["json"]`。两者需要相同的追踪（tracing）及同步释放（synchronous drop）配置。
@@ -60,6 +60,8 @@ rustflags = ["--cfg", "no_salsa_async_drops"]
 生成启用 `syntax` 的文档时，也将 `--cfg no_salsa_async_drops` 合入 `RUSTDOCFLAGS`。
 
 复制示例时，将所需配置加到调用方项目，再把生成文档里的代码放进 `src/main.rs`。从 Markdown 复制时跳过代码块中以 `# ` 开头的 Rustdoc 隐藏行（hidden line）。
+
+要把本地符号索引（symbol index）发送给远端，或查看具体查询用法，可以直接打开这两个章节。[索引快照和补丁同步](#symbol-index-sync) · [常用查询](#symbol-index-query-reference)
 
 ## 登记和查询文件清单（inventory）
 
@@ -1502,3 +1504,635 @@ fn main() {
 ```
 
 处理文件内容的多轮同步时，继续按文件标识和修订号发送语法树补丁和大纲补丁。结构快照中的文件路径可以与源码中的逻辑路径（logical path）同时展示。逻辑路径以具体编译实例（crate instance）的模块树为准，可通过 [按文件标识查询模块路径](#archive-module-paths) 获取。归档的文件表和记录表下标各自在所属档案内有效，跨档案使用文件标识加版本关联。接收方需要从大纲跳到具体语法节点时，用同源的 `ParsedFile` 调用 `OutlineNode::syntax`。
+
+<a id="symbol-index-usage"></a>
+
+## 查询和同步符号索引（symbol index）
+
+符号索引（symbol index）覆盖选定的一个 crate 或工作区（workspace）中参与本次分析的多个编译实例（crate instance）。开启 `syntax` 即可构建和查询。开启 `json` 可用默认编解码器（default codec）传输索引档案。使用自己的 `Codec` 时，`syntax` 已提供同样的序列化入口。
+
+[首次传输与补丁重放](#symbol-index-sync) · [构建一个 crate 的索引并查询](#symbol-index-local-queries) · [工作区多轮同步与跨 crate 查询](#symbol-index-workspace-sync) · [常用查询与注意事项](#symbol-index-query-reference)
+
+| 入口 | 能取得的信息 |
+| --- | --- |
+| `ModuleTree` | 按实际构建配置确定模块归属，提供编译实例、逻辑路径、文件版本和原文 |
+| `SymbolIndex::in_outline` | 从单文件大纲（file outline）的名称或签名定位声明、定义、形参和返回值类型等 |
+| `SymbolIndex::in_syntax` | 从具体语法树（CST）的任意选中元素定位符号，也可检查函数体内已记录的调用和引用 |
+| `Archive::bind_symbols` | 把已有的大纲或语法档案与同版索引关联，按记录编号查询。远端持有模块结构、大纲及恢复后的同轮索引时即可查询 |
+| `SymbolIndex::find`、`symbol`、`at`、`in_range` | 独立于视图，按名称、编号或文件位置访问同一份索引 |
+
+<a id="symbol-index-sync"></a>
+
+### 将本地索引快照发给远端，再用补丁同步新版
+
+本地和远端各自创建 `Serializer`。首次交付完整索引快照（snapshot）。远端存一份可继续打补丁（patch）的索引档案（archive），并用它恢复可查询的 `SymbolIndex`。后续交付指定基础版到目标版的补丁。
+
+| 阶段 | 本地发送 | 远端处理 |
+| --- | --- | --- |
+| 首次同步 | `capture_symbol_index(&local_index)` → `encode(&snapshot)` → 发送快照字节 | 用 `ArchiveKind::SymbolIndex` 解码，保留档案，再调用 `restore_symbol_index` |
+| 发送新版 | `before.compare(&after)` → `capture_symbol_update(&diff)` → `encode(&update.patch)` → 发送补丁字节 | 用 `ArchiveKind::SymbolPatch` 解码，把它应用到已保存的上一版档案。用新档案恢复索引，校验成功后替换这两项 |
+
+这个完整示例开启 `json` 即可运行。为突出传输过程，它用没有源码位置的外部类型构建第 10 版和第 11 版。真实项目可传入用模块树和已解析事实构建的两份索引。代码中的 `snapshot_bytes` 和 `patch_bytes` 分别是交给应用传输层的两条完整消息。远端从收到的字节开始处理。
+
+```rust
+# #[cfg(feature = "json")]
+fn main() {
+    use pi_rust_outline::{
+        serialization::{ArchiveKind, ArchiveLimits, JsonCodec, Serializer},
+        symbols::{SymbolFact, SymbolFacts, SymbolIndex, SymbolKind, SymbolLimits, SymbolQuery},
+    };
+    use std::sync::Arc;
+
+    fn local_index(snapshot: u64, types: &[(u64, &str)]) -> SymbolIndex {
+        let symbols: Vec<_> = types
+            .iter()
+            .map(|&(id, name)| SymbolFact {
+                id,
+                name,
+                kind: SymbolKind::Type,
+                declarations: &[],
+                definitions: &[],
+                static_type: None,
+            })
+            .collect();
+        SymbolIndex::build(
+            &[],
+            SymbolFacts {
+                scope: 42,
+                snapshot,
+                complete: false,
+                modules: &[],
+                symbols: &symbols,
+                references: &[],
+                implementations: &[],
+            },
+            SymbolLimits::default(),
+        )
+        .unwrap()
+    }
+
+    let sender = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    let receiver = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    let before = local_index(10, &[(1, "Record")]);
+
+    // 本地首次发送完整索引。应用发送 snapshot_bytes。
+    let snapshot = sender.capture_symbol_index(&before).unwrap();
+    let snapshot_bytes = sender.encode(&snapshot).unwrap();
+
+    // 远端初始化，保留档案供下一轮重放。
+    let mut remote_archive = receiver.decode(&snapshot_bytes, Some(ArchiveKind::SymbolIndex)).unwrap();
+    let mut remote_index = receiver.restore_symbol_index(&remote_archive).unwrap();
+    assert_eq!((remote_index.scope(), remote_index.snapshot()), (42, 10));
+    assert!(remote_index.find(SymbolQuery::named("Options")).next().is_none());
+
+    // 本地构建新版后，从第 10 版比较到第 11 版。应用发送 patch_bytes。
+    let after = local_index(11, &[(1, "Record"), (2, "Options")]);
+    let diff = before.compare(&after).unwrap();
+    let update = sender.capture_symbol_update(&diff).unwrap();
+    let patch_bytes = sender.encode(&update.patch).unwrap();
+
+    // 远端解码并重放。先恢复可查询的索引，再同时更新两项。
+    let patch = receiver.decode(&patch_bytes, Some(ArchiveKind::SymbolPatch)).unwrap();
+    let next_archive = receiver.apply_patch(&remote_archive, &patch).unwrap();
+    let next_index = receiver.restore_symbol_index(&next_archive).unwrap();
+    (remote_archive, remote_index) = (next_archive, next_index);
+
+    assert_eq!(remote_archive, sender.capture_symbol_index(&after).unwrap());
+    assert_eq!(remote_index.snapshot(), 11);
+    assert_eq!(remote_index.find(SymbolQuery::named("Options")).next().unwrap().id(), 2);
+    assert!(receiver.apply_patch(&remote_archive, &patch).is_err());
+}
+# #[cfg(not(feature = "json"))]
+# fn main() {}
+```
+
+- `SnapshotUpdate::patch` 用于同步。`SnapshotUpdate::diff` 可按需独立编码发送，供远端展示新增、删除和更新。仅同步时发送补丁即可。
+- 每条补丁匹配自己的基础版本。远端漏收某轮时，本地可从远端当前确认的版本直接生成到最新版的补丁，或重新发送完整索引快照。示例末尾验证了已应用的补丁针对第 11 版会被拒绝。
+- 应用前核对档案类别，重放由库核对范围、版本和摘要。接收端应处理返回的错误，校验和恢复成功后才交付新版。为同一范围保留最新成功档案，下一轮用该档案作为输入。
+
+<a id="symbol-index-local-queries"></a>
+
+### 构建一个 crate 的索引并查询
+
+先从 `FileInventory` 和 `SourceSession` 构建实际对应的逻辑模块树（logical module tree）。再由名称解析（name resolution）的事实提供者填入 `SymbolFacts`。应用已有的分析器（analyzer）应直接输出稳定的符号编号、所属符号和原始字节位置。下面手写一组已知关系，展示正式构建入口的各项输入。示例选取部分关系，因此设置 `complete: false`。
+
+```rust
+# #[cfg(feature = "syntax")]
+fn main() {
+    use pi_rust_outline::{
+        inventory::{FileInventory, InventoryEntry, VirtualPath},
+        module_tree::{BuildContext, ModuleBudget, ModuleSources, ModuleTree},
+        outline::OutlineName,
+        source::FileVersion,
+        submission::SourceSession,
+        symbols::{
+            SymbolFact, SymbolFacts, SymbolIndex, SymbolKind, SymbolLimits, SymbolLocation,
+            SymbolModuleFact, SymbolOccurrenceKind, SymbolQuery, SymbolReference, SymbolReferenceKind,
+        },
+        syntax::RustEdition,
+    };
+    use std::{num::NonZeroU32, sync::Arc};
+
+    let text = "pub type Count = u32;\npub static LIMIT: Count = 8;\n\
+                pub fn run(value: Count) -> Count { value + LIMIT }\n";
+    let path = VirtualPath::new(0, "src/lib.rs").unwrap();
+    let file = FileVersion { file_id: 1, revision: 4 };
+    let inventory = Arc::new(
+        FileInventory::new(
+            [InventoryEntry::File { path: path.clone(), file_id: file.file_id, rust: None }],
+            [VirtualPath::new(0, "").unwrap()],
+        )
+        .unwrap(),
+    );
+    let mut session = SourceSession::new(Arc::clone(&inventory), 4096);
+    let source = session.submit(file, text.as_bytes().to_vec()).unwrap();
+    let sources = ModuleSources::capture(&inventory, &session, []).unwrap();
+    let tree = ModuleTree::build(
+        &sources,
+        BuildContext {
+            crate_instance_id: 10,
+            root: &path,
+            edition: RustEdition::Rust2021,
+            target_triple: "x86_64-unknown-linux-gnu",
+            compilation_mode: "lib",
+            cfg_source: "example",
+            cfg_complete: true,
+            cfg: &[],
+            path_mappings: &[],
+        },
+        ModuleBudget { files: 4, nodes: NonZeroU32::new(16).unwrap(), candidates: 16 },
+    )
+    .unwrap();
+
+    // 本例只在固定的原文中定位已知关系。应用应使用分析器输出的字节位置。
+    let at = |fragment: &str, name: &str| {
+        let start = (text.find(fragment).unwrap() + fragment.find(name).unwrap()) as u32;
+        SymbolLocation { module: 11, start, end: start + name.len() as u32 }
+    };
+    let annotation = at("LIMIT: Count", "Count");
+    let limit_use = at("+ LIMIT", "LIMIT");
+    let sites = [
+        ("Count", SymbolKind::Type, at("type Count", "Count")),
+        ("LIMIT", SymbolKind::Static, at("static LIMIT", "LIMIT")),
+        ("run", SymbolKind::Function, at("fn run", "run")),
+    ];
+    let symbols: Vec<_> = sites
+        .iter()
+        .enumerate()
+        .map(|(i, (name, kind, location))| SymbolFact {
+            id: i as u64 + 1,
+            name,
+            kind: *kind,
+            declarations: std::slice::from_ref(location),
+            definitions: std::slice::from_ref(location),
+            static_type: (*kind == SymbolKind::Static).then_some(annotation),
+        })
+        .collect();
+    let references = [
+        SymbolReference {
+            target: 1,
+            location: annotation,
+            kind: SymbolReferenceKind::StaticType,
+            owner: Some(2),
+        },
+        SymbolReference {
+            target: 1,
+            location: at("value: Count", "Count"),
+            kind: SymbolReferenceKind::Type,
+            owner: Some(3),
+        },
+        SymbolReference {
+            target: 1,
+            location: at("-> Count", "Count"),
+            kind: SymbolReferenceKind::Type,
+            owner: Some(3),
+        },
+        SymbolReference {
+            target: 2,
+            location: limit_use,
+            kind: SymbolReferenceKind::Value,
+            owner: Some(3),
+        },
+    ];
+    let index = SymbolIndex::build(
+        &[&tree],
+        SymbolFacts {
+            scope: 10,
+            snapshot: 1,
+            complete: false,
+            modules: &[SymbolModuleFact { id: 11, module: tree.root(), source: &source, complete: false }],
+            symbols: &symbols,
+            references: &references,
+            implementations: &[],
+        },
+        SymbolLimits::default(),
+    )
+    .unwrap();
+
+    // 从函数大纲查两个签名类型位置，再从对应语法节点查函数体内的 LIMIT 引用。
+    let outline = tree.root().definition().unwrap().outline;
+    let run =
+        outline.nodes().find(|node| matches!(node.name(), OutlineName::Named { text: "run", .. })).unwrap();
+    let signature = index.in_outline(&run).unwrap();
+    assert_eq!(signature.iter().filter(|hit| hit.symbol.name() == "Count").count(), 2);
+    assert!(!signature.iter().any(|hit| hit.symbol.name() == "LIMIT"));
+
+    let parsed = outline.parse_syntax();
+    let function = run.syntax(&parsed).unwrap();
+    let implementation = index.in_syntax(&function).unwrap();
+    assert!(implementation.iter().any(|hit| hit.symbol.name() == "LIMIT"
+        && hit.kind == SymbolOccurrenceKind::Reference(SymbolReferenceKind::Value)));
+
+    // 按名称、种类、编译实例及逻辑模块路径查静态项。空路径指向 crate 根模块。
+    let limit = index
+        .find(SymbolQuery {
+            kind: Some(SymbolKind::Static),
+            crate_instance_id: Some(10),
+            module_path: Some(&[]),
+            ..SymbolQuery::named("LIMIT")
+        })
+        .next()
+        .unwrap();
+    let declaration = limit.declarations()[0];
+    let definition = limit.definitions()[0];
+    assert_eq!(declaration, definition);
+    assert_eq!(index.module(definition.module).unwrap().path.relative(), "src/lib.rs");
+
+    // 查静态项的类型标注，再把光标位置解析成该位置引用的类型。
+    let annotation = limit.static_type().unwrap();
+    let hits = index.at(file, annotation.start).unwrap();
+    assert!(hits.iter().any(|hit| hit.symbol.name() == "Count"
+        && hit.kind == SymbolOccurrenceKind::Reference(SymbolReferenceKind::StaticType)));
+
+    // 按源码范围查引用，或从符号反查使用位置并找到所属函数。
+    let uses = index.in_range(file, limit_use.start..limit_use.end).unwrap();
+    assert_eq!(uses[0].symbol.id(), limit.id());
+    let reference = limit.references()[0];
+    assert_eq!(reference.location, limit_use);
+    assert_eq!(reference.owner.and_then(|id| index.symbol(id)).unwrap().name(), "run");
+}
+# #[cfg(not(feature = "syntax"))]
+# fn main() {}
+```
+
+`declarations()` 与 `definitions()` 可以指向同一个位置。没有实现体的函数声明仍可保存声明位置。外部符号（external symbol）也可以拥有编号和入向引用，声明与定义位置为空。解析器（parser）可以从部分无效源码恢复视图。事实不足时提交已确认的关系并保留部分覆盖状态（partial coverage）。`is_complete()` 为假时，空查询结果只表示这份索引未记录匹配项。
+
+<a id="symbol-index-workspace-sync"></a>
+
+### 同步工作区索引并从远端大纲查询
+
+每个选定的语义快照（semantic snapshot）拥有独立的只读索引（read-only index）。同一版本的多个视图可以借用同一实例。需要共同持有时可由应用使用 `Arc<SymbolIndex>`。工作区示例覆盖 A、B 两个 crate 的本次构建实例。A 的签名通过导入别名（import alias）使用 B 的类型，并在函数体里调用 B 的自由函数（free function）。初次发送索引快照、模块结构和 A 的大纲。接着用同一解码入口接收 10→20、20→35 两轮变化，并演示从第 10 版直接追到第 35 版，以及从第 35 版回到第 20 版。远端持有编码后的大纲，查询过程无需构建语法树。
+
+```rust
+# #[cfg(feature = "json")]
+fn main() {
+    use pi_rust_outline::{
+        diff::{DiffInput, DiffOptions},
+        inventory::{FileInventory, InventoryEntry, VirtualPath},
+        module_tree::{BuildContext, ModuleBudget, ModuleSources, ModuleTree},
+        outline::FileOutline,
+        serialization::{
+            Archive, ArchiveInput, ArchiveKind, ArchiveLimits, ArchiveValue, JsonCodec, ModuleScope,
+            RecordKind, Serializer,
+        },
+        source::FileVersion,
+        submission::SourceSession,
+        symbols::{
+            SymbolFact, SymbolFacts, SymbolIndex, SymbolKind, SymbolLimits, SymbolLocation,
+            SymbolModuleFact, SymbolOccurrenceKind, SymbolQuery, SymbolRecord, SymbolReference,
+            SymbolReferenceKind, TraitImplementation,
+        },
+        syntax::RustEdition,
+    };
+    use std::{
+        collections::{BTreeSet, VecDeque},
+        num::NonZeroU32,
+        sync::Arc,
+    };
+
+    const SCOPE: u64 = 90;
+    const B: &str = "pub struct User;\npub trait Draw {}\nimpl Draw for User {}\n\
+                     pub fn load(user: User) -> User { check(user) }\n\
+                     pub fn save(user: User) -> User { check(user) }\n\
+                     pub fn check(user: User) -> User { user }\n";
+    struct Version {
+        index: SymbolIndex,
+        outline: FileOutline,
+        structure: Archive,
+    }
+
+    fn site(module: u64, text: &str, fragment: &str, name: &str) -> SymbolLocation {
+        let start = (text.find(fragment).unwrap() + fragment.rfind(name).unwrap()) as u32;
+        SymbolLocation { module, start, end: start + name.len() as u32 }
+    }
+
+    fn build(revision: u64, callee: (&str, u64), codec: &Serializer<JsonCodec>) -> Version {
+        let a = format!(
+            "pub use b::User as Account;\npub fn run(user: Account) -> Account {{ b::{}(user) }}\n",
+            callee.0
+        );
+        let paths =
+            [VirtualPath::new(0, "a/src/lib.rs").unwrap(), VirtualPath::new(0, "b/src/lib.rs").unwrap()];
+        let inventory = Arc::new(
+            FileInventory::new(
+                paths.iter().enumerate().map(|(i, path)| InventoryEntry::File {
+                    path: path.clone(),
+                    file_id: i as u64 + 1,
+                    rust: None,
+                }),
+                [VirtualPath::new(0, "").unwrap()],
+            )
+            .unwrap(),
+        );
+        let mut session = SourceSession::new(Arc::clone(&inventory), 4096);
+        let a_source = session.submit(FileVersion { file_id: 1, revision }, a.as_bytes().to_vec()).unwrap();
+        let b_source =
+            session.submit(FileVersion { file_id: 2, revision: 1 }, B.as_bytes().to_vec()).unwrap();
+        let sources = ModuleSources::capture(&inventory, &session, []).unwrap();
+        let tree = |i: usize| {
+            ModuleTree::build(
+                &sources,
+                BuildContext {
+                    crate_instance_id: i as u64 + 101,
+                    root: &paths[i],
+                    edition: RustEdition::Rust2021,
+                    target_triple: "x86_64-unknown-linux-gnu",
+                    compilation_mode: "lib",
+                    cfg_source: "example",
+                    cfg_complete: true,
+                    cfg: &[],
+                    path_mappings: &[],
+                },
+                ModuleBudget { files: 4, nodes: NonZeroU32::new(16).unwrap(), candidates: 16 },
+            )
+            .unwrap()
+        };
+        let a_tree = tree(0);
+        let b_tree = tree(1);
+
+        let entries = [
+            (1, "User", SymbolKind::Type, site(22, B, "struct User", "User")),
+            (2, "Draw", SymbolKind::Trait, site(22, B, "trait Draw", "Draw")),
+            (3, "run", SymbolKind::Function, site(11, &a, "fn run", "run")),
+            (4, "load", SymbolKind::Function, site(22, B, "fn load", "load")),
+            (5, "save", SymbolKind::Function, site(22, B, "fn save", "save")),
+            (6, "check", SymbolKind::Function, site(22, B, "fn check", "check")),
+        ];
+        let symbols: Vec<_> = entries
+            .iter()
+            .map(|(id, name, kind, location)| SymbolFact {
+                id: *id,
+                name,
+                kind: *kind,
+                declarations: std::slice::from_ref(location),
+                definitions: std::slice::from_ref(location),
+                static_type: None,
+            })
+            .collect();
+        let references = [
+            SymbolReference {
+                target: 1,
+                location: site(11, &a, "use b::User", "User"),
+                kind: SymbolReferenceKind::Import,
+                owner: None,
+            },
+            SymbolReference {
+                target: 1,
+                location: site(11, &a, "user: Account", "Account"),
+                kind: SymbolReferenceKind::Type,
+                owner: Some(3),
+            },
+            SymbolReference {
+                target: 1,
+                location: site(11, &a, "-> Account", "Account"),
+                kind: SymbolReferenceKind::Type,
+                owner: Some(3),
+            },
+            SymbolReference {
+                target: callee.1,
+                location: site(11, &a, &format!("b::{}", callee.0), callee.0),
+                kind: SymbolReferenceKind::Call,
+                owner: Some(3),
+            },
+            SymbolReference {
+                target: 6,
+                location: site(22, B, "load(user: User) -> User { check", "check"),
+                kind: SymbolReferenceKind::Call,
+                owner: Some(4),
+            },
+            SymbolReference {
+                target: 6,
+                location: site(22, B, "save(user: User) -> User { check", "check"),
+                kind: SymbolReferenceKind::Call,
+                owner: Some(5),
+            },
+        ];
+        let index = SymbolIndex::build(
+            &[&a_tree, &b_tree],
+            SymbolFacts {
+                scope: SCOPE,
+                snapshot: revision,
+                complete: false,
+                modules: &[
+                    SymbolModuleFact { id: 11, module: a_tree.root(), source: &a_source, complete: false },
+                    SymbolModuleFact { id: 22, module: b_tree.root(), source: &b_source, complete: false },
+                ],
+                symbols: &symbols,
+                references: &references,
+                implementations: &[TraitImplementation {
+                    trait_symbol: 2,
+                    location: site(22, B, "impl Draw for User", "impl Draw for User"),
+                    self_type: Some(1),
+                }],
+            },
+            SymbolLimits::default(),
+        )
+        .unwrap();
+        let structure = codec
+            .capture_module_snapshot(
+                ModuleScope::Workspace(SCOPE),
+                DiffInput { snapshot: revision, view: &inventory },
+            )
+            .unwrap();
+        Version { index, outline: FileOutline::parse(a_source, RustEdition::Rust2021), structure }
+    }
+
+    // 广度优先遍历（breadth-first search）。同一快照里，每个符号至多入队一次。
+    fn calls(index: &SymbolIndex, seed: u64, max_hops: u32) -> Vec<u64> {
+        let mut seen = BTreeSet::from([seed]);
+        let mut queue = VecDeque::from([(seed, 0)]);
+        let mut found = Vec::new();
+        while let Some((id, hops)) = queue.pop_front() {
+            if hops == max_hops {
+                continue;
+            }
+            let Some(symbol) = index.symbol(id) else { continue };
+            for edge in symbol.outgoing().filter(|edge| edge.kind == SymbolReferenceKind::Call) {
+                if seen.insert(edge.target) {
+                    found.push(edge.target);
+                    queue.push_back((edge.target, hops + 1));
+                }
+            }
+        }
+        found
+    }
+
+    let sender = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    let receiver = Serializer::new(Arc::new(JsonCodec), ArchiveLimits::default());
+    // 示例把网络收发压缩成一次字节交接。实际传输分别发送编码后的字节。
+    let transmit = |archive: &Archive, kind| {
+        let bytes = sender.encode(archive).unwrap();
+        receiver.decode(&bytes, Some(kind)).unwrap()
+    };
+
+    let v10 = build(10, ("load", 4), &sender);
+    let v20 = build(20, ("save", 5), &sender);
+    let v35 = build(35, ("check", 6), &sender);
+    assert_eq!(calls(&v10.index, 3, 1), [4]);
+    assert_eq!(calls(&v10.index, 3, 2), [4, 6]);
+
+    let baseline =
+        Arc::new(transmit(&sender.capture_symbol_index(&v10.index).unwrap(), ArchiveKind::SymbolIndex));
+    let mut remote_index = Arc::clone(&baseline);
+    let mut remote_structure = transmit(&v10.structure, ArchiveKind::ModuleSnapshot);
+    let mut remote_outline =
+        transmit(&sender.capture(ArchiveInput::FileOutline(&v10.outline)).unwrap(), ArchiveKind::Outline);
+    for (before, after) in [(&v10, &v20), (&v20, &v35)] {
+        let compared = before.index.compare(&after.index).unwrap();
+        assert!(compared.changes().any(|change| matches!(
+            change.after, Some(SymbolRecord::Reference(edge)) if edge.kind == SymbolReferenceKind::Call
+        )));
+        let update = sender.capture_symbol_update(&compared).unwrap();
+        let diff = transmit(&update.diff, ArchiveKind::SymbolDiff);
+        let changed_calls: Vec<_> = diff
+            .records
+            .iter()
+            .filter_map(|row| {
+                if !matches!(row.type_name.as_str(), "symbol_reference" | "remove_symbol_reference") {
+                    return None;
+                }
+                let field = row.fields.iter().find(|field| field.name == "data")?;
+                let ArchiveValue::Texts(cells) = &field.value else { return None };
+                match cells.as_slice() {
+                    [target, _, _, _, role, _] if role == "call" => {
+                        Some((row.type_name.as_str(), target.as_str()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(changed_calls.len(), 2);
+        assert!(changed_calls.iter().any(|(kind, _)| *kind == "remove_symbol_reference"));
+        let index_patch = transmit(&update.patch, ArchiveKind::SymbolPatch);
+        let next_index = receiver.apply_patch(&remote_index, &index_patch).unwrap();
+        assert!(receiver.apply_patch(&next_index, &index_patch).is_err());
+
+        let layout = sender.capture_module_update(&before.structure, &after.structure, &[]).unwrap();
+        let next_structure = receiver
+            .apply_patch(&remote_structure, &transmit(&layout.patch, ArchiveKind::ModulePatch))
+            .unwrap();
+        let view = sender
+            .capture_outline_update(
+                DiffInput { snapshot: before.index.snapshot(), view: &before.outline },
+                DiffInput { snapshot: after.index.snapshot(), view: &after.outline },
+                DiffOptions::default(),
+                &[],
+            )
+            .unwrap();
+        let next_outline = receiver
+            .apply_patch(&remote_outline, &transmit(&view.patch, ArchiveKind::OutlinePatch))
+            .unwrap();
+
+        // 应用在所有检查成功后统一替换这一轮展示的数据。
+        (remote_index, remote_structure, remote_outline) =
+            (Arc::new(next_index), next_structure, next_outline);
+    }
+
+    let skipped = sender.capture_symbol_update(&v10.index.compare(&v35.index).unwrap()).unwrap();
+    assert_eq!(
+        &receiver.apply_patch(&baseline, &transmit(&skipped.patch, ArchiveKind::SymbolPatch)).unwrap(),
+        remote_index.as_ref()
+    );
+
+    let reverse = sender.capture_symbol_update(&v35.index.compare(&v20.index).unwrap()).unwrap();
+    let rolled_back =
+        receiver.apply_patch(&remote_index, &transmit(&reverse.patch, ArchiveKind::SymbolPatch)).unwrap();
+    assert_eq!(receiver.restore_symbol_index(&rolled_back).unwrap().snapshot(), 20);
+
+    // 用远端恢复的索引及同轮大纲，从 A 的函数签名追到 B 的类型定义。
+    let index = receiver.restore_symbol_index(&remote_index).unwrap();
+    assert_eq!(index.snapshot(), 35);
+    assert_eq!(remote_structure, v35.structure);
+    let run_record = remote_outline
+        .records
+        .iter()
+        .position(|row| row.kind == RecordKind::OutlineNode && row.name.as_deref() == Some("run"))
+        .unwrap();
+    let binding = remote_outline.bind_symbols(&index).unwrap();
+    let signature = binding.in_record(run_record as u32).unwrap();
+    let user = signature
+        .iter()
+        .find(|hit| hit.kind == SymbolOccurrenceKind::Reference(SymbolReferenceKind::Type))
+        .unwrap()
+        .symbol;
+    let definition = user.definitions()[0];
+    let module = index.module(definition.module).unwrap();
+    assert_eq!(module.path.relative(), "b/src/lib.rs");
+    assert_eq!(module.file, FileVersion { file_id: 2, revision: 1 });
+    assert_eq!(user.references().iter().filter(|edge| edge.owner == Some(3)).count(), 2);
+    assert!(signature
+        .iter()
+        .all(|hit| hit.kind != SymbolOccurrenceKind::Reference(SymbolReferenceKind::Call)));
+
+    // 限定在 B 的 crate 根模块查特征及其实现头部，再取得实现目标。
+    let draw = index
+        .find(SymbolQuery {
+            kind: Some(SymbolKind::Trait),
+            crate_instance_id: Some(102),
+            module_path: Some(&[]),
+            ..SymbolQuery::named("Draw")
+        })
+        .next()
+        .unwrap();
+    let implementation = draw.implementations()[0];
+    assert_eq!(index.module(implementation.location.module).unwrap().path.relative(), "b/src/lib.rs");
+    let implemented_for = implementation.self_type.unwrap();
+    assert_eq!(index.symbol(implemented_for).unwrap().name(), "User");
+
+    // 直接查询索引中已传来的调用关系，可以继续跨模块查询和反查。
+    assert_eq!(calls(&index, 3, 2), [6]);
+    let check = index.find(SymbolQuery::named("check")).next().unwrap();
+    let callers: BTreeSet<_> = check
+        .references()
+        .iter()
+        .filter(|edge| edge.kind == SymbolReferenceKind::Call)
+        .filter_map(|edge| edge.owner.and_then(|id| index.symbol(id)))
+        .map(|caller| caller.name())
+        .collect();
+    assert_eq!(callers, BTreeSet::from(["load", "run", "save"]));
+}
+# #[cfg(not(feature = "json"))]
+# fn main() {}
+```
+
+<a id="symbol-index-query-reference"></a>
+
+### 常用查询和注意事项
+
+| 要查的信息 | 调用方式 | 可运行示例 |
+| --- | --- | --- |
+| 一个已知编号的符号，或某 crate 下同名候选 | `index.symbol(id)`。按名称用 `index.find(SymbolQuery { kind, crate_instance_id, module_path, .. })` | [查静态项 LIMIT](#symbol-index-local-queries) |
+| 原文件的一个字节位置，或区间里的符号 | `index.at(file, byte)` 和 `index.in_range(file, start..end)` | [查类型标注和使用位置](#symbol-index-local-queries) |
+| 声明、定义和源码所在文件 | `symbol.declarations()` 或 `symbol.definitions()`，再用 `index.module(location.module)` 取文件路径和修订号 | [从 A 的大纲跳到 B 的类型定义](#symbol-index-workspace-sync) |
+| 静态项显式类型的构成 | `symbol.static_type()` 取整个标注范围，在该范围查 `StaticType` 引用 | [查 LIMIT 的 Count 类型](#symbol-index-local-queries) |
+| 特征由哪些类型实现 | `trait_symbol.implementations()`，按 `location` 跳到实现头部，按非空的 `self_type` 找目标类型 | [查 Draw 的实现](#symbol-index-workspace-sync) |
+| 一个函数调用了谁，谁调用了它 | 用 `outgoing()` 跟随 `target`，用 `references()` 反查 `Call` 并跟随 `owner` | [逐层调用与反查](#symbol-index-workspace-sync) |
+| 所选大纲条目或语法节点涉及哪些符号 | 本地用 `in_outline`、`in_syntax`。远端用 `archive.bind_symbols(&index)?.in_record(record_id)` | [本地选择视图](#symbol-index-local-queries) · [远端选择大纲记录](#symbol-index-workspace-sync) |
+
+- **精确查询。** `find` 按完整名称返回候选，可用 `kind`、`crate_instance_id` 和 `module_path` 收窄，根模块的路径段为空。`find` 对每个匹配的符号编号返回一次。`at` 和 `in_range` 保留同一文件在多个模块中的位置命中，可从 `module(hit.location.module)` 得到命中的实例和逻辑路径。已得到符号编号时用 `symbol(id)`。对调用点或别名用 `at(FileVersion, byte)`，结果的 `symbol` 是提交事实时确定的目标。`in_range` 只返回完整落入给定半开区间的命中。
+- **定位和继续查。** `SymbolLocation::module` 是本索引的模块编号。经 `module(id)` 可取实际文件、逻辑路径和 Rust 版本（edition），再用原始 UTF-8 字节位置打开相应版本的语法树或大纲。静态项的 `static_type()` 给出整个显式类型标注的位置，区间内的 `StaticType` 引用可以指向多个组成类型。特征（trait）的 `implementations()` 直接给出实现头部位置，可选择沿 `self_type` 读取具体类型。
+- **级联（cascade）和多级查询（multi-hop query）。** 从签名位置的命中取得目标，再读该目标的定义或所属模块，就完成一次级联。进一步用 `outgoing()` 逐级跟随 `target`。设置最大层级并按当前快照中的编号去重，可以处理循环引用（cyclic reference）。`references()` 从目标反查引用位置，有 `owner` 时可继续反查调用方或使用者。索引能回答提供者已记录的函数体关系，大纲选中范围始终以名称或签名为界。
+- **身份和覆盖。** 语义快照版本与文件修订号各自分配。同一范围的稳定模块编号及符号编号跨版本指向同一实体。新增实体使用新编号。工作区有多个构建目标或配置时，按实际编译实例输入各棵逻辑模块树。构建过程中缺源码、遇到未知配置或未覆盖模块时，覆盖标记可为假。没有语义事实的远端可以从收到的索引恢复全部已记录关系。
+- **比较与传输。** `compare` 比较同一范围内任意两个已构建版本。相同版本和内容具有空差异（empty diff），同版标识发生内容冲突时返回错误。仅文件修订号、内容摘要等来源证据变化时，语义差异可为空，补丁仍推进到目标快照。差异用于展示前后记录，补丁只编码重放所需的变化和摘要。多位接收端（receiver）持有同一基础版本时可共享同一对编码结果。
+- **自动验证。** `apply_patch` 核对档案类别、范围、版本、预算和两端摘要（digest），返回完整新版档案。失败保留原快照。索引、模块结构、语法树和大纲的补丁各自匹配自己的基础数据。应用可以独立缓存并在匹配时组合展示。`bind_symbols` 核对文件版本、Rust 版本、原文及索引位置。`in_record` 核对所选档案记录的范围。本地解析器可从残缺函数恢复签名。远端大纲缺少可确认的函数主体或分号边界时，仅按名称定位声明与定义。多个语义快照共享同一份文件时，调用方用本轮范围和语义版本选取索引，文件字节相同也可能对应不同的跨库绑定。
+- **档案和限额。** `SymbolIndex`、`SymbolDiff`、`SymbolPatch` 使用档案格式 3。先通过 `capture_symbol_index` 或 `capture_symbol_update` 生成档案，再用配置的 `Codec` 编解码。差异根记录含范围和新旧语义版本。差异中的旧侧使用 `remove_` 前缀，同键更新也保留该旧侧。补丁同键更新只发新版记录，删除使用 `remove_`。优先从只读索引和公开差异借用结构化结果。保留合适的 `SymbolLimits` 与 `ArchiveLimits`，只给实际需要的大小。应用负责认证发送方，远端大纲的签名等语法信息来自可信生成端捕获的视图。

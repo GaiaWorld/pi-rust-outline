@@ -23,6 +23,8 @@ pub mod serialization;
 pub mod source;
 pub mod submission;
 #[cfg(feature = "syntax")]
+pub mod symbols;
+#[cfg(feature = "syntax")]
 pub mod syntax;
 #[cfg(feature = "syntax")]
 pub mod views;
