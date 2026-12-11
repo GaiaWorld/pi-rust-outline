@@ -20,13 +20,17 @@ use crate::source::{FileVersion, SourceSpan, SourceText};
 // 内部设计（internal design），供源码维护。
 // ParsedFile 持有一份已验收的原文及该 Rust 版本的解析结果。同一原文的持有方
 // 可以分别解析，解析键总是由源码文本的文件版本与此次 Rust 版本组成。
-// 借用 SourceText::text 调用 SourceFile::parse，然后只调用一次 Parse::errors。
-// 错误位置及语法元素位置都交给 SourceText::span 校验，位置不可用时仍保留诊断消息。
+// 解析器按 Rust 的词法分析前处理（lexical preprocessing）规则接收输入。构造结果前
+// 将诊断和词元（token）定位回同一原文。位置不可用时仍保留诊断消息。
 // 有序子元素借用同一原文，从根的叶子词元按源码顺序可逐字节重建该份源码。
 // 树的具体表示归本模块，公开读取时按需创建语法元素，避免整树副本。
 // 解析（parsing）同步完成。发布后通过共享借用读取，原文随最后一份 Arc 回收。
 // no_salsa_async_drops 使树资源在执行释放（drop）的线程回收。
 // 最终应用的静态追踪关闭及日志桥接关闭条件用于上游解析和诊断收集。
+// tests/syntax.rs 的 test_bom_and_crlf_preserve_the_original_source 与
+// test_only_a_leading_bom_is_removed_from_parser_input 核对解析输入和原文词元。
+// test_crlf_normalization_preserves_genuine_errors 与 test_bare_cr_in_raw_literals_is_reported
+// 核对换行后的真实错误仍对应原始字节。
 
 // @trace 1
 /// Rust 版本（edition），用于显式选择解析规则。
@@ -108,9 +112,9 @@ impl SyntaxLocation {
 }
 
 // @trace 5
-/// 语法诊断（syntax diagnostic），带上游消息及可用的原始源码位置。
+/// 语法诊断（syntax diagnostic），带可读消息及可用的原始源码位置。
 pub struct SyntaxDiagnostic {
-    // 诊断消息（diagnostic message）保留上游提供的内容。
+    // 诊断消息（diagnostic message）来自上游结果或本模块的补充检查。
     message: String,
     // 源码位置（source span）由同次解析的原文验证。
     span: Option<SourceSpan>,
@@ -127,15 +131,15 @@ impl ParsedFile {
     /// 约束文件大小，并在文件之间安排预算（budget）或取消（cancellation）。
     ///
     /// 构建须满足模块文档的同步释放（synchronous drop）和追踪（tracing）条件。
-    /// 原文借用用于本次解析，内存随树和诊断的实际大小增长。
+    /// Rust 语法输入忽略开头的一个字节顺序标记（BOM），将每对 CRLF 转为 LF 一次。
+    /// 具体语法树（CST）和诊断位置对应原始字节。包含 CRLF 时需要临时解析文本。
     ///
     /// # 恐慌（Panics）
     ///
     /// 上游解析器（parser）的内部断言（assertion）失败时可能触发恐慌（panic）。
     /// 资源耗尽遵循分配器（allocator）和构建配置。
     pub fn parse(source: Arc<SourceText>, edition: RustEdition) -> Self {
-        let tree = parse_inner(source.text(), edition);
-        let diagnostics = collect_diagnostics(&source, &tree);
+        let (tree, diagnostics) = parse_inner(&source, edition);
         Self {
             source,
             edition,
@@ -164,8 +168,9 @@ impl ParsedFile {
         root_inner(self, &self.tree)
     }
 
-    /// 按上游顺序借用本次解析的语法诊断（syntax diagnostic）。
+    /// 借用本次解析的语法诊断（syntax diagnostic）。
     ///
+    /// 上游诊断保持原有顺序。补充诊断追加在其后。
     /// 空切片表示本次解析没有诊断。
     pub fn diagnostics(&self) -> &[SyntaxDiagnostic] {
         &self.diagnostics
@@ -263,11 +268,6 @@ impl SyntaxDiagnostic {
     pub fn span(&self) -> Option<SourceSpan> {
         self.span
     }
-}
-
-// 在树创建后收存同次诊断。读取 diagnostics() 直接借用已存结果。
-fn collect_diagnostics(source: &SourceText, tree: &Parse<SourceFile>) -> Vec<SyntaxDiagnostic> {
-    collect_diagnostics_inner(source, tree)
 }
 
 include!("syntax_inner.rs");

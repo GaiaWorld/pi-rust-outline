@@ -111,6 +111,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 源码输入错误（source input error）用 `source::SourceInputError` 分类。非预期偏移（unexpected offset）给出下一块新增内容的起点，重放冲突（replay conflict）给出首个不同的字节。超过字节上限（byte limit exceeded）、超过声明长度（declared length exceeded）或内存预留失败（allocation failed）时保留此前收到的字节。无效 UTF-8（invalid UTF-8）用 `valid_up_to` 标出起始偏移，`error_len` 为 `None` 表示文件尾处字符不完整。
 
+### 源码文件编码及加载错误
+
+按 Rust 的源码输入规则提交 UTF-8 字节。文件可带一个开头的 UTF-8 字节顺序标记（BOM），换行可用 LF、CRLF 或两者混合。字节上限包含 BOM 和实际换行字节。`SourceText::text()` 借用全部原始内容，适合用原始字节位置跳转和核对快照（snapshot）。[Rust 源码输入格式](https://doc.rust-lang.org/reference/input-format.html)
+
+UTF-16、GBK、GB2312 等文件应先在调用方转换为 UTF-8。加载入口按 UTF-8 校验字节。整文件提交或分块收齐后，非法编码在进入语法解析前返回 `SourceInputError::InvalidUtf8`。例如 UTF-16LE 的开头字节 `FF FE` 会在偏移 `0` 失败。缺少编码信息时，能通过 UTF-8 检查的字节按 UTF-8 解释。
+
+```rust
+use pi_rust_outline::source::{FileVersion, SourceInputError, SourceText};
+
+fn main() -> Result<(), SourceInputError> {
+    let version = FileVersion { file_id: 1, revision: 0 };
+    let raw = "\u{feff}pub fn read() {}\r\n";
+    let source = SourceText::from_bytes(version, raw.as_bytes().to_vec(), 128)?;
+    assert_eq!(source.text(), raw);
+
+    let utf16 = FileVersion { file_id: 2, revision: 0 };
+    let bytes = vec![0xff, 0xfe, b'f', 0];
+    let error = SourceText::from_bytes(utf16, bytes, 128)
+        .err()
+        .expect("UTF-16LE 的 BOM 无法通过 UTF-8 检查");
+    assert_eq!(error, SourceInputError::InvalidUtf8 {
+        valid_up_to: 0,
+        error_len: Some(1),
+    });
+    eprintln!("{error}");
+    Ok(())
+}
+```
+
 ## 按位置读取源码
 
 `SourceText::span` 校验范围和两个 UTF-8 字符边界，支持文件尾的空范围。在 `SourceSpan` 上用 `version()`、`start_byte()` 和 `end_byte()` 读取身份和端点。用 `SourceText::slice` 从同一文件版本（file version）借用这个范围的原文。范围无效或版本不符时会得到 `None`。
@@ -201,6 +230,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 使用 `syntax::ParsedFile::parse` 解析已完成且通过 UTF-8 检查的源码文本（source text）。直接构造的 `SourceText` 用 `Arc::new` 共享。`SourceSession::submit` 和 `finish` 已返回 `Arc<SourceText>`，可直接传入解析入口，需要继续持有时用 `Arc::clone` 共享。传入具体 Rust 版本（edition），然后用 `key()` 读取组合后的解析键（parse key）。
 
 用 `root()` 读具体语法树（CST）的文件根，`children()` 按源码顺序遍历直接子元素，`is_token()` 区分词元（token）与节点（node）。通过 `span()` 和 `source().slice(span)` 读原文。语法诊断（syntax diagnostic）由 `diagnostics()` 随树一起提供，位置是原始 UTF-8 的字节范围。无可用位置的诊断仍有消息。
+
+### 解析带 BOM 和 CRLF 的文件
+
+`ParsedFile::parse` 在词法分析（lexing）前从解析输入移除开头的一个 BOM，并把每对原始 CRLF 转为 LF 一次。多行字符串和反斜杠续行（line continuation）按同一规则解析。语法树的词元、注释及诊断仍指向原始字节。`CR CR LF` 会保留首个 CR，字面量中的非法裸回车（bare CR）仍会报告。有效 UTF-8 含有语法错误时，调用方可同时读取语法树和诊断。[Rust 换行规则](https://doc.rust-lang.org/reference/input-format.html#crlf-normalization)
+
+```rust
+# #[cfg(feature = "syntax")]
+fn main() {
+    use pi_rust_outline::source::{FileVersion, SourceText};
+    use pi_rust_outline::syntax::{ParsedFile, RustEdition};
+    use std::sync::Arc;
+
+    let version = FileVersion { file_id: 3, revision: 0 };
+    let raw = "\u{feff}pub const SHADER: &str = \"void main() {\r\n    中;\r\n}\";\r\n";
+    let source = SourceText::from_bytes(version, raw.as_bytes().to_vec(), 256).unwrap();
+    let parsed = ParsedFile::parse(Arc::new(source), RustEdition::Rust2021);
+    assert!(parsed.diagnostics().is_empty());
+    let original_range = parsed.root().span().unwrap();
+    assert_eq!(parsed.source().slice(original_range), Some(raw));
+
+    let bad = "\u{feff}pub const SHADER: &str = r#\"中\r字\"#;\r\n";
+    let version = FileVersion { revision: 1, ..version };
+    let source = SourceText::from_bytes(version, bad.as_bytes().to_vec(), 256).unwrap();
+    let parsed = ParsedFile::parse(Arc::new(source), RustEdition::Rust2021);
+    let offset = bad.find('\r').unwrap() as u32;
+    let span = parsed.source().span(offset, offset + 1);
+    assert!(parsed.diagnostics().iter().any(|diagnostic| diagnostic.span() == span));
+    assert_eq!(parsed.source().slice(span.unwrap()), Some("\r"));
+}
+# #[cfg(not(feature = "syntax"))]
+# fn main() {}
+```
 
 以下示例从同一份解析结果（parse result）读取具体语法树（CST）和可恢复语法错误的诊断（syntax diagnostic）。
 

@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use pi_rust_outline::outline::FileOutline;
 use pi_rust_outline::source::{FileInput, FileVersion, SourceSpan, SourceText};
 use pi_rust_outline::syntax::{ParseKey, ParsedFile, RustEdition, SyntaxElement};
 
@@ -327,6 +328,141 @@ fn test_edition_and_file_version_keep_results_independent() {
     assert!(newer.diagnostics().is_empty());
 }
 
+// @trace 7
+/// `ParsedFile::parse` 先按 Rust 规则处理文件开头和换行（line ending），再建立
+/// 具体语法树（CST）。原文词元、注释和诊断仍采用原始 UTF-8 的字节位置。
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn test_bom_and_crlf_preserve_the_original_source() {
+    let version = FileVersion { file_id: 12, revision: 0 };
+    let raw = concat!(
+        "\u{feff}#!/usr/bin/env rust-script\r\n//! 着色器\r\n",
+        "/// 函数说明\r\nfn shader() {\r\n",
+        "    let vs = \"中\r\n着色器\";\n",
+        "    let fs = \"a\\\r\n b\";\r\n",
+        "    let bytes = b\"a\r\nb\";\r\n",
+        "    let c_string = c\"a\r\nb\";\r\n",
+        "    let raw = r#\"a\r\nb\"#;\r\n}\r\n",
+    );
+    let parsed = parse_text(version, raw, RustEdition::Rust2024);
+    assert!(parsed.diagnostics().is_empty());
+    assert_eq!(parsed.root().span(), parsed.source().span(0, raw.len() as u32));
+    let mut restored = String::new();
+    let mut saw_shebang = false;
+    for (_, token, kind, span) in tree_elements(&parsed) {
+        if token {
+            assert_eq!(span.start_byte() as usize, restored.len());
+            let text = parsed.source().slice(span).unwrap();
+            if kind == "SHEBANG" {
+                assert_eq!(text, "#!/usr/bin/env rust-script\r\n");
+                assert_eq!(span.start_byte(), 3);
+                saw_shebang = true;
+            }
+            restored.push_str(text);
+        }
+    }
+    assert!(saw_shebang);
+    assert_eq!(restored, raw);
+
+    let outline = FileOutline::from_parsed(&parsed);
+    assert!(outline.diagnostics().is_empty());
+    let function = outline.roots().next().unwrap();
+    let comment = function.comments().next().unwrap();
+    assert_eq!(comment.raw(), "/// 函数说明\r");
+    assert_eq!(comment.body(), " 函数说明");
+
+    let version_without_bom = FileVersion { file_id: 22, revision: 0 };
+    let (_, body) = raw.split_once("\r\n").unwrap();
+    let plain = parse_text(version_without_bom, body, RustEdition::Rust2024);
+    assert!(plain.diagnostics().is_empty());
+    assert_eq!(plain.source().text(), body);
+
+    let len = raw.len() as u32;
+    let position_in_crlf = raw.find('\r').unwrap() + 1;
+    for split in [1, 2, position_in_crlf] {
+        let mut input = FileInput::begin(version, Some(len), len).unwrap();
+        input.push_chunk(0, &raw.as_bytes()[..split]).unwrap();
+        input.push_chunk(split as u32, &raw.as_bytes()[split..]).unwrap();
+        let chunked = ParsedFile::parse(Arc::new(input.finish().unwrap()), RustEdition::Rust2024);
+        assert!(chunked.diagnostics().is_empty());
+        assert_eq!(tree_elements(&chunked), tree_elements(&parsed));
+    }
+}
+
+// @trace 8
+/// `ParsedFile::parse` 的归一化（normalization）只移除文件首个 BOM。
+/// 首个 BOM 以外的字符按 Rust 语法处理。
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn test_only_a_leading_bom_is_removed_from_parser_input() {
+    let version = FileVersion { file_id: 13, revision: 0 };
+    let bom = parse_text(version, "\u{feff}", RustEdition::Rust2024);
+    assert!(bom.diagnostics().is_empty());
+    let root = bom.root().span().unwrap();
+    assert_eq!(bom.source().slice(root), Some("\u{feff}"));
+
+    let version = FileVersion { file_id: 14, revision: 0 };
+    let double = parse_text(version, "\u{feff}\u{feff}fn f() {}", RustEdition::Rust2024);
+    assert_eq!(double.diagnostics().len(), 1);
+    assert_eq!(double.diagnostics()[0].span(), double.source().span(3, 3));
+
+    let version = FileVersion { file_id: 15, revision: 0 };
+    let raw = "const TEXT: &str = \"\u{feff}\";";
+    let inside = parse_text(version, raw, RustEdition::Rust2024);
+    assert!(inside.diagnostics().is_empty());
+    assert!(tree_elements(&inside).iter().any(|(_, token, _, span)| {
+        *token && inside.source().slice(*span) == Some("\"\u{feff}\"")
+    }));
+}
+
+// @trace 9
+/// `ParsedFile::parse` 对成对 CRLF 只处理一次，保留真正的裸回车（bare CR）、
+/// 转义错误及零宽位置。
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn test_crlf_normalization_preserves_genuine_errors() {
+    let version = FileVersion { file_id: 16, revision: 0 };
+    let raw = "\u{feff}const TEXT: &str = \"中\r\r\nzzz\";\r\n";
+    let parsed = parse_text(version, raw, RustEdition::Rust2024);
+    let position = raw.find('\r').unwrap() as u32;
+    assert_eq!(parsed.diagnostics().len(), 1);
+    assert_eq!(parsed.diagnostics()[0].span(), parsed.source().span(position, position));
+
+    let version = FileVersion { file_id: 17, revision: 0 };
+    let raw = "\u{feff}const TEXT: &str = \"中\r\n\\q\";\r\n";
+    let parsed = parse_text(version, raw, RustEdition::Rust2024);
+    let position = raw.find("\\q").unwrap() as u32;
+    assert!(parsed.diagnostics().iter().any(|diagnostic| {
+        diagnostic.message().contains("Invalid escape")
+            && diagnostic.span() == parsed.source().span(position, position)
+    }));
+    assert!(parsed.diagnostics().iter().all(|diagnostic| !diagnostic.message().contains('\r')));
+
+    let version = FileVersion { file_id: 18, revision: 0 };
+    let raw = "\u{feff}fn earlier() {}\r\nfn 未闭合(\r\n";
+    let parsed = parse_text(version, raw, RustEdition::Rust2024);
+    let position = raw.rfind('\r').unwrap() as u32;
+    assert_eq!(parsed.diagnostics().len(), 2);
+    assert!(parsed.diagnostics().iter().all(|diagnostic| {
+        diagnostic.span() == parsed.source().span(position, position)
+    }));
+}
+
+// @trace 10
+/// `ParsedFile::parse` 报告原始字面量（raw literal）中实际保留的裸回车（bare CR）。
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn test_bare_cr_in_raw_literals_is_reported() {
+    let prefixes = ["r#\"", "br#\"", "cr#\""];
+    for (index, prefix) in prefixes.into_iter().enumerate() {
+        let version = FileVersion { file_id: 19 + index as u64, revision: 0 };
+        for (revision, ending) in ["\r", "\r\r\n"].into_iter().enumerate() {
+            let raw = format!("fn example() {{ let _ = {prefix}a{ending}b\"#; }}");
+            let version = FileVersion { revision: revision as u64, ..version };
+            let parsed = parse_text(version, &raw, RustEdition::Rust2024);
+            let position = raw.find('\r').unwrap() as u32;
+            assert_eq!(parsed.diagnostics().len(), 1, "{raw:?}");
+            assert_eq!(parsed.diagnostics()[0].span(), parsed.source().span(position, position + 1));
+        }
+    }
+}
+
 /// 在浏览器专用工作线程（Dedicated Web Worker）中执行同一组公开接口（API）断言。
 #[cfg(target_arch = "wasm32")]
 #[no_mangle]
@@ -338,6 +474,10 @@ pub extern "C" fn run_syntax_tests() -> u32 {
         test_lexical_and_tree_diagnostics_keep_original_order,
         test_eof_diagnostic_keeps_zero_width_position,
         test_edition_and_file_version_keep_results_independent,
+        test_bom_and_crlf_preserve_the_original_source,
+        test_only_a_leading_bom_is_removed_from_parser_input,
+        test_crlf_normalization_preserves_genuine_errors,
+        test_bare_cr_in_raw_literals_is_reported,
     ];
     for case in &cases {
         case();

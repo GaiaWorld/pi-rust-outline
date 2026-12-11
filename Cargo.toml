@@ -1,6 +1,6 @@
 [package]
 name = "pi-rust-outline"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 description = "解析 Rust 源码并生成具体语法树（CST）、单文件大纲（file outline）与逻辑模块树（logical module tree）"
 license = "Apache-2.0"
